@@ -69,6 +69,19 @@ namespace mv
 			// Callers that keep per-frame copies of a resource need to know how many.
 			u32 framesInFlight() const { return framesInFlight_; }
 
+			// --- GPU timestamps ---------------------------------------------------
+			//
+			// A per-frame ring of query slots for profiling. writeTimestamp stamps
+			// the GPU clock into a slot on the frame's command buffer; the backend
+			// resolves the frame's slots at endFrame, and readTimestamps returns
+			// the oldest completed frame's values in milliseconds (monotonic within
+			// that frame -- callers difference adjacent slots). The default is a
+			// backend without the feature: stamps vanish, reads return zero.
+			static constexpr u32 kMaxTimestamps = 64;
+
+			virtual void writeTimestamp(CommandBufferHandle cmd, u32 slot) { (void)cmd; (void)slot; }
+			virtual u32 readTimestamps(f64* outMs, u32 capacity) { (void)outMs; (void)capacity; return 0; }
+
 			virtual CommandBufferHandle allocateCommandBuffer(EQueueType type) = 0;
 
 

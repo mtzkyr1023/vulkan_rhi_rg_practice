@@ -12,10 +12,24 @@ namespace mv::props
 			f32 model[16]{};
 
 			u32 materialIndex = 0;
-			f32 pad[3]{};
+			f32 uvScroll[2]{};
+			f32 pad = 0.0f;
 		};
 
 		static_assert(sizeof(PropGpuConstants) == 80, "the prop push constants must stay inside the guaranteed block");
+
+		// Must match PropShadowConstants in shadow_prop.hlsl. Same block with the
+		// cascade index in what the main pass leaves as padding.
+		struct PropShadowGpuConstants
+		{
+			f32 model[16]{};
+
+			u32 materialIndex = 0;
+			u32 cascadeIndex = 0;
+			f32 pad[2]{};
+		};
+
+		static_assert(sizeof(PropShadowGpuConstants) == 80, "the prop shadow push constants must stay inside the guaranteed block");
 	}
 
 	bool PropRenderer::initialize(
@@ -76,6 +90,38 @@ namespace mv::props
 
 		pipeline_ = rhi_->createGraphicsPipeline(pipelineDesc);
 
+		// The cascade depth variant: same vertex fetch, cascade projection in the
+		// shader, and the engine's shadow raster state -- above all the bias, or
+		// these casters would acne where the scene's do not.
+		if (shaders.shadowVs != nullptr && shaders.shadowPs != nullptr)
+		{
+			rhi::ShaderDesc shadowVsDesc{ rhi::EShaderType::eVertex, shaders.shadowVs, shaders.shadowVsSize, "VSMain" };
+			rhi::ShaderDesc shadowPsDesc{ rhi::EShaderType::eFragment, shaders.shadowPs, shaders.shadowPsSize, "PSMain" };
+
+			rhi::GraphicsPipelineDesc shadowDesc{};
+			shadowDesc.vs = rhi_->createShader(shadowVsDesc);
+			shadowDesc.ps = rhi_->createShader(shadowPsDesc);
+			shadowDesc.layoutHandle = pipelineLayout_;
+
+			shadowDesc.vertexLayout = pipelineDesc.vertexLayout;
+
+			shadowDesc.depth.depthTestEnable = true;
+			shadowDesc.depth.depthWriteEnable = true;
+			shadowDesc.depth.depthCompareOp = rhi::ECompareOp::eLessEqual;
+
+			shadowDesc.rasterizer.cullMode = rhi::ECullMode::eNone;
+			shadowDesc.rasterizer.depthBiasConstant = 2.0f;
+			shadowDesc.rasterizer.depthBiasSlope = 3.0f;
+
+			// The cascade fit's depth range hugs each slice; casters between the
+			// light and the slice flatten onto the near plane instead of clipping.
+			shadowDesc.rasterizer.depthClampEnable = true;
+
+			shadowDesc.depthFormat = rhi::ETextureFormat::eD32_SFLOAT;
+
+			shadowPipeline_ = rhi_->createGraphicsPipeline(shadowDesc);
+		}
+
 		ready_ = pipeline_ != INVALID_HANDLE;
 
 		return ready_;
@@ -110,6 +156,199 @@ namespace mv::props
 
 		for (const auto& primitive : model.primitives)
 		{
+			constants.materialIndex = primitive.material;
+
+			rhi_->pushConstants(cmd, pipelineLayout_, &constants, sizeof(constants), 0);
+			rhi_->drawIndexed(cmd, primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+		}
+	}
+
+	void PropRenderer::recordSubset(
+		rhi::CommandBufferHandle cmd,
+		const asset::Model& model,
+		const math::Mat4& transform,
+		const u32* primitiveIndices,
+		u32 primitiveCount,
+		rhi::BindGroupHandle sceneGroup,
+		rhi::BindGroupHandle bindlessGroup,
+		const f32* uvScroll)
+	{
+		if (!ready_ || model.vertexBuffer == INVALID_HANDLE || primitiveIndices == nullptr ||
+			sceneGroup == INVALID_HANDLE || bindlessGroup == INVALID_HANDLE)
+			return;
+
+		rhi_->bindGraphicsPipeline(cmd, pipeline_);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 0, sceneGroup);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 1, bindlessGroup);
+
+		rhi_->bindVertexBuffer(cmd, 0, model.vertexBuffer, sizeof(asset::ModelVertex), 0);
+		rhi_->bindIndexBuffer(cmd, model.indexBuffer, rhi::EIndexFormat::eUint32, 0);
+
+		PropGpuConstants constants{};
+		std::memcpy(constants.model, transform.m, sizeof(constants.model));
+
+		if (uvScroll != nullptr)
+		{
+			constants.uvScroll[0] = uvScroll[0];
+			constants.uvScroll[1] = uvScroll[1];
+		}
+
+		for (u32 i = 0; i < primitiveCount; i++)
+		{
+			if (primitiveIndices[i] >= (u32)model.primitives.size())
+				continue;
+
+			const auto& primitive = model.primitives[primitiveIndices[i]];
+
+			constants.materialIndex = primitive.material;
+
+			rhi_->pushConstants(cmd, pipelineLayout_, &constants, sizeof(constants), 0);
+			rhi_->drawIndexed(cmd, primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+		}
+	}
+
+	void PropRenderer::recordShadow(
+		rhi::CommandBufferHandle cmd,
+		const asset::Model& model,
+		const math::Mat4& transform,
+		u32 cascadeIndex,
+		rhi::BindGroupHandle sceneGroup,
+		rhi::BindGroupHandle bindlessGroup)
+	{
+		if (shadowPipeline_ == INVALID_HANDLE || model.vertexBuffer == INVALID_HANDLE ||
+			sceneGroup == INVALID_HANDLE || bindlessGroup == INVALID_HANDLE)
+			return;
+
+		rhi_->bindGraphicsPipeline(cmd, shadowPipeline_);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 0, sceneGroup);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 1, bindlessGroup);
+
+		rhi_->bindVertexBuffer(cmd, 0, model.vertexBuffer, sizeof(asset::ModelVertex), 0);
+		rhi_->bindIndexBuffer(cmd, model.indexBuffer, rhi::EIndexFormat::eUint32, 0);
+
+		PropShadowGpuConstants constants{};
+		std::memcpy(constants.model, transform.m, sizeof(constants.model));
+		constants.cascadeIndex = cascadeIndex;
+
+		for (const auto& primitive : model.primitives)
+		{
+			constants.materialIndex = primitive.material;
+
+			rhi_->pushConstants(cmd, pipelineLayout_, &constants, sizeof(constants), 0);
+			rhi_->drawIndexed(cmd, primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+		}
+	}
+
+	void PropRenderer::recordArray(
+		rhi::CommandBufferHandle cmd,
+		const asset::Model& model,
+		const math::Mat4* locals,
+		u32 count,
+		const math::Mat4& base,
+		rhi::BindGroupHandle sceneGroup,
+		rhi::BindGroupHandle bindlessGroup)
+	{
+		if (!ready_ || model.vertexBuffer == INVALID_HANDLE || locals == nullptr || count == 0 ||
+			sceneGroup == INVALID_HANDLE || bindlessGroup == INVALID_HANDLE)
+			return;
+
+		rhi_->bindGraphicsPipeline(cmd, pipeline_);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 0, sceneGroup);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 1, bindlessGroup);
+
+		rhi_->bindVertexBuffer(cmd, 0, model.vertexBuffer, sizeof(asset::ModelVertex), 0);
+		rhi_->bindIndexBuffer(cmd, model.indexBuffer, rhi::EIndexFormat::eUint32, 0);
+
+		PropGpuConstants constants{};
+
+		for (u32 i = 0; i < count; i++)
+		{
+			const math::Mat4 full = locals[i] * base;
+			std::memcpy(constants.model, full.m, sizeof(constants.model));
+
+			for (const auto& primitive : model.primitives)
+			{
+				constants.materialIndex = primitive.material;
+
+				rhi_->pushConstants(cmd, pipelineLayout_, &constants, sizeof(constants), 0);
+				rhi_->drawIndexed(cmd, primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+			}
+		}
+	}
+
+	void PropRenderer::recordShadowArray(
+		rhi::CommandBufferHandle cmd,
+		const asset::Model& model,
+		const math::Mat4* locals,
+		u32 count,
+		const math::Mat4& base,
+		u32 cascadeIndex,
+		rhi::BindGroupHandle sceneGroup,
+		rhi::BindGroupHandle bindlessGroup)
+	{
+		if (shadowPipeline_ == INVALID_HANDLE || model.vertexBuffer == INVALID_HANDLE ||
+			locals == nullptr || count == 0 ||
+			sceneGroup == INVALID_HANDLE || bindlessGroup == INVALID_HANDLE)
+			return;
+
+		rhi_->bindGraphicsPipeline(cmd, shadowPipeline_);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 0, sceneGroup);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 1, bindlessGroup);
+
+		rhi_->bindVertexBuffer(cmd, 0, model.vertexBuffer, sizeof(asset::ModelVertex), 0);
+		rhi_->bindIndexBuffer(cmd, model.indexBuffer, rhi::EIndexFormat::eUint32, 0);
+
+		PropShadowGpuConstants constants{};
+		constants.cascadeIndex = cascadeIndex;
+
+		for (u32 i = 0; i < count; i++)
+		{
+			const math::Mat4 full = locals[i] * base;
+			std::memcpy(constants.model, full.m, sizeof(constants.model));
+
+			for (const auto& primitive : model.primitives)
+			{
+				constants.materialIndex = primitive.material;
+
+				rhi_->pushConstants(cmd, pipelineLayout_, &constants, sizeof(constants), 0);
+				rhi_->drawIndexed(cmd, primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+			}
+		}
+	}
+
+	void PropRenderer::recordShadowSubset(
+		rhi::CommandBufferHandle cmd,
+		const asset::Model& model,
+		const math::Mat4& transform,
+		u32 cascadeIndex,
+		const u32* primitiveIndices,
+		u32 primitiveCount,
+		rhi::BindGroupHandle sceneGroup,
+		rhi::BindGroupHandle bindlessGroup)
+	{
+		if (shadowPipeline_ == INVALID_HANDLE || model.vertexBuffer == INVALID_HANDLE ||
+			primitiveIndices == nullptr ||
+			sceneGroup == INVALID_HANDLE || bindlessGroup == INVALID_HANDLE)
+			return;
+
+		rhi_->bindGraphicsPipeline(cmd, shadowPipeline_);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 0, sceneGroup);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 1, bindlessGroup);
+
+		rhi_->bindVertexBuffer(cmd, 0, model.vertexBuffer, sizeof(asset::ModelVertex), 0);
+		rhi_->bindIndexBuffer(cmd, model.indexBuffer, rhi::EIndexFormat::eUint32, 0);
+
+		PropShadowGpuConstants constants{};
+		std::memcpy(constants.model, transform.m, sizeof(constants.model));
+		constants.cascadeIndex = cascadeIndex;
+
+		for (u32 i = 0; i < primitiveCount; i++)
+		{
+			if (primitiveIndices[i] >= (u32)model.primitives.size())
+				continue;
+
+			const auto& primitive = model.primitives[primitiveIndices[i]];
+
 			constants.materialIndex = primitive.material;
 
 			rhi_->pushConstants(cmd, pipelineLayout_, &constants, sizeof(constants), 0);

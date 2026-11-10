@@ -37,6 +37,15 @@ namespace mv
 			u32 indexCount = 0;
 
 			material::MaterialHandle material = INVALID_HANDLE;
+
+			// This primitive's own extent in model space, for anything that has
+			// to treat a sub-mesh separately -- the tank's turret, for one.
+			math::Vec3 boundsMin{ 1e30f, 1e30f, 1e30f };
+			math::Vec3 boundsMax{ -1e30f, -1e30f, -1e30f };
+
+			// The name of the node this primitive came from, so a model's parts
+			// can be picked out by what the author called them (wheels, tracks).
+			std::string name;
 		};
 
 		struct Model
@@ -67,6 +76,11 @@ namespace mv
 			// retain geometry -- for callers that need the shape itself, like a physics
 			// convex hull. Empty otherwise.
 			std::vector<ModelVertex> cpuVertices;
+
+			// The merged index array, retained alongside: what lets one primitive's
+			// mesh be lifted back out (the track-link template, for one). Primitive
+			// firstIndex/indexCount address into this exactly as into the GPU buffer.
+			std::vector<u32> cpuIndices;
 		};
 
 		// --- skinned models --------------------------------------------------------
@@ -110,6 +124,10 @@ namespace mv
 
 		struct SkinnedJoint
 		{
+			// The source node's name, for finding IK chains by what the artist
+			// called the bones.
+			std::string name;
+
 			// Index into SkinnedModel::joints, -1 for a root.
 			s32 parent = -1;
 
@@ -196,6 +214,22 @@ namespace mv
 			// Keep the merged vertex array in Model::cpuVertices after upload.
 			void setRetainGeometry(bool retain) { retainGeometry_ = retain; }
 
+			// Uniform scale baked into the vertices along with the node transforms,
+			// for models authored at the wrong size for this world. Applies to the
+			// next load() calls; reset to 1 when done.
+			void setLoadScale(f32 scale) { loadScale_ = scale; }
+
+			// Overrides every material's metallic factor while >= 0. Stylized packs
+			// ship flat-colour materials that leave metallic at glTF's default of
+			// 1.0 -- full mirror, no diffuse -- which reads as grey plastic sky.
+			// Reset to -1 when done.
+			void setMetallicOverride(f32 metallic) { metallicOverride_ = metallic; }
+
+			// A pure rotation baked into positions and normals after the node
+			// transforms, for models authored in another axis convention (Z-up
+			// exports, sideways-facing vehicles). Reset to identity when done.
+			void setLoadRotation(const math::Mat4& rotation) { loadRotation_ = rotation; }
+
 			const std::vector<TextureSource>& textureSources() const { return textureSources_; }
 
 			// The sources are only needed while the virtual textures are being built.
@@ -226,6 +260,10 @@ namespace mv
 		private:
 			bool retainSources_ = false;
 			bool retainGeometry_ = false;
+
+			f32 loadScale_ = 1.0f;
+			f32 metallicOverride_ = -1.0f;
+			math::Mat4 loadRotation_ = math::Mat4::identity();
 
 			std::vector<TextureSource> textureSources_;
 		};

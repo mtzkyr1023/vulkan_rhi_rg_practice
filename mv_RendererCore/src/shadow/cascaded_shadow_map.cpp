@@ -150,7 +150,20 @@ namespace mv::shadow
 				: math::Vec3{ 0.0f, 1.0f, 0.0f };
 
 			const math::Mat4 view = math::lookAtRH(center - lightDir * backoff, center, up);
-			math::Mat4 proj = math::orthoRH(-radius, radius, -radius, radius, 0.0f, backoff + radius);
+
+			// The depth range hugs the slice sphere rather than reaching all the way
+			// back to the light eye. A range of [0, backoff + radius] technically
+			// contains every caster, but backoff carries the whole scene extent, so
+			// the constant depth bias -- a fraction of the range -- became metres of
+			// world-space slack: anything shorter than a house stopped casting at
+			// all. With the tight range the shadow pipelines enable depth clamp, so
+			// a caster between the light and the slice still rasterises, flattened
+			// onto the near plane, exactly where an occluder that far out belongs.
+			const f32 depthMargin = 10.0f;
+
+			math::Mat4 proj = math::orthoRH(
+				-radius, radius, -radius, radius,
+				backoff - radius - depthMargin, backoff + radius + depthMargin);
 
 			// Texel snapping. Without it the cascade slides continuously with the camera and
 			// every shadow edge shimmers, because the same world position keeps landing on a

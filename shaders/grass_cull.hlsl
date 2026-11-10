@@ -15,6 +15,7 @@
 
 #define MV_CUSTOM_PUSH_CONSTANTS
 #include "common.hlsli"
+#include "track_common.hlsli"
 
 // Must match CullGpuConstants in grass_field.cpp.
 struct GrassCullConstants
@@ -32,7 +33,9 @@ struct GrassCullConstants
 	float  waterLevel;
 	float  density;
 	float  bladeHeight;
-	float  _cullPad;
+
+	// 1 when the track field binding is real; 0 leaves the placeholder unread.
+	float  trackEnabled;
 
 	uint   fieldResolution;
 	uint   bladesPerSide;
@@ -55,6 +58,9 @@ RWStructuredBuffer<float4> instances : register(u1, space0);
 // instanceCount is the append counter -- the atomic below is the only bookkeeping the
 // whole system has.
 RWStructuredBuffer<uint> drawArgs : register(u2, space0);
+
+// The track-mark imprint field: blades under a rut come out short and pressed over.
+StructuredBuffer<float> trackField : register(t3, space0);
 
 float2 mvGrassHash(float2 cell)
 {
@@ -152,13 +158,19 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 			return;
 	}
 
+	// Crushed under the tracks: the imprint shortens the blade and presses it
+	// over. Faded by camera distance inside half the torus extent, so the field's
+	// world-anchored wrap can never flatten a patch it was not driven on.
+	const float track = cull.trackEnabled * mvTrackSample(trackField, rootXZ) *
+		(1.0f - smoothstep(kTrackFadeNear, kTrackFadeFar, distance_));
+
 	// Survived: append. The counter is the indirect draw's instanceCount itself.
 	uint slot;
 	InterlockedAdd(drawArgs[1], 1, slot);
 
-	const float scale = (0.6f + 0.8f * h1.y) * (0.7f + 0.6f * grow);
+	const float scale = (0.6f + 0.8f * h1.y) * (0.7f + 0.6f * grow) * (1.0f - 0.8f * track);
 
 	instances[slot * 3 + 0] = float4(rootXZ.x, heightMetres, rootXZ.y, scale);
 	instances[slot * 3 + 1] = float4(terrainNormal, h1.y);
-	instances[slot * 3 + 2] = float4(h0.x * 6.2831853f, 0.12f + 0.25f * h1.y, h0.y, 0.0f);
+	instances[slot * 3 + 2] = float4(h0.x * 6.2831853f, 0.12f + 0.25f * h1.y + 0.9f * track, h0.y, track);
 }

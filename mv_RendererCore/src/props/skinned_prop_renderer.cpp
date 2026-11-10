@@ -19,6 +19,18 @@ namespace mv::props
 
 		static_assert(sizeof(SkinnedGpuConstants) == 80, "the skinned push constants must stay inside the guaranteed block");
 
+		// Must match SkinnedShadowConstants in shadow_skinned.hlsl.
+		struct SkinnedShadowGpuConstants
+		{
+			f32 model[16]{};
+
+			u32 materialIndex = 0;
+			u32 cascadeIndex = 0;
+			f32 pad[2]{};
+		};
+
+		static_assert(sizeof(SkinnedShadowGpuConstants) == 80, "the skinned shadow push constants must stay inside the guaranteed block");
+
 		// The palette buffer stores rows, not matrices: a float4 element sidesteps
 		// every question about structured float4x4 layout across the two compilers.
 		constexpr u32 kRowsPerJoint = 4;
@@ -118,6 +130,34 @@ namespace mv::props
 
 		pipeline_ = rhi_->createGraphicsPipeline(pipelineDesc);
 
+		// The cascade depth variant: same skinning, cascade projection, the
+		// engine's shadow bias.
+		if (shaders.shadowVs != nullptr && shaders.shadowPs != nullptr)
+		{
+			rhi::ShaderDesc shadowVsDesc{ rhi::EShaderType::eVertex, shaders.shadowVs, shaders.shadowVsSize, "VSMain" };
+			rhi::ShaderDesc shadowPsDesc{ rhi::EShaderType::eFragment, shaders.shadowPs, shaders.shadowPsSize, "PSMain" };
+
+			rhi::GraphicsPipelineDesc shadowDesc{};
+			shadowDesc.vs = rhi_->createShader(shadowVsDesc);
+			shadowDesc.ps = rhi_->createShader(shadowPsDesc);
+			shadowDesc.layoutHandle = pipelineLayout_;
+
+			shadowDesc.vertexLayout = pipelineDesc.vertexLayout;
+
+			shadowDesc.depth.depthTestEnable = true;
+			shadowDesc.depth.depthWriteEnable = true;
+			shadowDesc.depth.depthCompareOp = rhi::ECompareOp::eLessEqual;
+
+			shadowDesc.rasterizer.cullMode = rhi::ECullMode::eNone;
+			shadowDesc.rasterizer.depthBiasConstant = 2.0f;
+			shadowDesc.rasterizer.depthBiasSlope = 3.0f;
+			shadowDesc.rasterizer.depthClampEnable = true;
+
+			shadowDesc.depthFormat = rhi::ETextureFormat::eD32_SFLOAT;
+
+			shadowPipeline_ = rhi_->createGraphicsPipeline(shadowDesc);
+		}
+
 		ready_ = pipeline_ != INVALID_HANDLE;
 
 		return ready_;
@@ -175,6 +215,41 @@ namespace mv::props
 
 		SkinnedGpuConstants constants{};
 		std::memcpy(constants.model, transform.m, sizeof(constants.model));
+
+		for (const auto& primitive : model.primitives)
+		{
+			constants.materialIndex = primitive.material;
+
+			rhi_->pushConstants(cmd, pipelineLayout_, &constants, sizeof(constants), 0);
+			rhi_->drawIndexed(cmd, primitive.indexCount, 1, primitive.firstIndex, 0, 0);
+		}
+	}
+
+	void SkinnedPropRenderer::recordShadow(
+		rhi::CommandBufferHandle cmd,
+		const asset::SkinnedModel& model,
+		const math::Mat4& transform,
+		u32 frameIndex,
+		u32 cascadeIndex,
+		rhi::BindGroupHandle sceneGroup,
+		rhi::BindGroupHandle bindlessGroup)
+	{
+		if (shadowPipeline_ == INVALID_HANDLE || model.vertexBuffer == INVALID_HANDLE ||
+			frameIndex >= paletteGroups_.size() ||
+			sceneGroup == INVALID_HANDLE || bindlessGroup == INVALID_HANDLE)
+			return;
+
+		rhi_->bindGraphicsPipeline(cmd, shadowPipeline_);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 0, sceneGroup);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 1, bindlessGroup);
+		rhi_->bindBindGroup(cmd, pipelineLayout_, 2, paletteGroups_[frameIndex]);
+
+		rhi_->bindVertexBuffer(cmd, 0, model.vertexBuffer, sizeof(asset::SkinnedVertex), 0);
+		rhi_->bindIndexBuffer(cmd, model.indexBuffer, rhi::EIndexFormat::eUint32, 0);
+
+		SkinnedShadowGpuConstants constants{};
+		std::memcpy(constants.model, transform.m, sizeof(constants.model));
+		constants.cascadeIndex = cascadeIndex;
 
 		for (const auto& primitive : model.primitives)
 		{

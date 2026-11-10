@@ -31,7 +31,7 @@ void CSMain(uint3 id : SV_DispatchThreadID)
 	const float u = (float(id.x) + 0.5f) / float(terrain.fieldSize);
 	const float v = (float(id.y) + 0.5f) / float(terrain.fieldSize);
 
-	const float h = mvNoiseSample(terrain.noise, u, v);
+	const float h = mvTerrainCompositeSample(terrain.noise, u, v);
 
 	heights[id.y * terrain.fieldSize + id.x] = h;
 

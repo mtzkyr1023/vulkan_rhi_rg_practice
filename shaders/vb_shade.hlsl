@@ -9,6 +9,7 @@
 // would be meaningless, and without them every texture fetch would collapse to mip 0.
 
 #include "pbr.hlsli"
+#include "track_common.hlsli"
 
 // space2 == descriptor set 2, used only by this pass. The visibility buffer is
 // deliberately not in set 0, so it is never both a render target and a bound resource.
@@ -29,6 +30,17 @@ Texture2D<uint2>              visibility  : register(t3, space2);
 // equivalent of. u4 rather than u0 so its Vulkan binding number does not collide with
 // the SRVs above.
 RWStructuredBuffer<uint>      textureFeedback : register(u4, space2);
+
+// The GTAO pass's result for this pixel: bent normal in rgb, visibility in a.
+Texture2D<float4>             gtaoTexture : register(t5, space2);
+
+// The SSGI pass's half-resolution bounce: irradiance in rgb, hit confidence in a.
+// Sampled bilinearly, which is also the upsample.
+Texture2D<float4>             ssgiTexture : register(t6, space2);
+
+// The track-mark imprint field (see track_common.hlsli): pressed-in dirt where
+// the tank's belts have been.
+StructuredBuffer<float>       trackField : register(t7, space2);
 
 struct VSOutput
 {
@@ -304,11 +316,64 @@ ShadeOutput PSMain(VSOutput input)
 	case MV_DEBUG_CASCADE:
 		return makeOutput(float4(cascadeDebugColor(surface.worldPosition), 1.0f));
 
+	// The GTAO buffer raw: creases and contact points dark, the open field white.
+	case MV_DEBUG_GTAO:
+		return makeOutput(float4(gtaoTexture.Load(int3(pixel, 0)).aaa, 1.0f));
+
+	// The average unoccluded direction: should lean away from walls and out of pits.
+	case MV_DEBUG_BENT_NORMAL:
+		return makeOutput(float4(gtaoTexture.Load(int3(pixel, 0)).rgb, 1.0f));
+
+	// The screen-space bounce alone, scaled down to display range.
+	case MV_DEBUG_SSGI:
+		return makeOutput(float4(
+			ssgiTexture.SampleLevel(samplers[MV_SAMPLER_LINEAR_CLAMP], input.uv, 0.0f).rgb * 0.25f, 1.0f));
+
+	// The probe irradiance alone, scaled down to display range. Purple marks where
+	// the grid answered nothing (out of window, or every neighbour buried).
+	case MV_DEBUG_GI:
+	{
+		float giWeight;
+		const float3 giIrradiance = mvGiIrradiance(
+			surface.worldPosition, normalize(surface.geometricNormal), giWeight);
+
+		if (giWeight <= 0.0f)
+			return makeOutput(float4(0.15f, 0.0f, 0.15f, 1.0f));
+
+		return makeOutput(float4(giIrradiance * 0.2f, 1.0f));
+	}
+
 	default:
 		break;
 	}
 
 	float4 baseColor = sampleBaseColor(surface);
 
-	return makeOutput(shadeSurface(surface, baseColor));
+	// Track marks: the belts' pressed-in dirt, darkening whatever up-facing
+	// surface sits inside a rut. Faded by camera distance inside half the torus
+	// extent so the field's world-anchored wrap can never show a ghost.
+	{
+		const float3 up = normalize(surface.geometricNormal);
+		const float track = mvTrackSample(trackField, surface.worldPosition.xz)
+			* saturate(up.y * 1.8f - 0.8f)
+			* (1.0f - smoothstep(kTrackFadeNear, kTrackFadeFar,
+				length(surface.worldPosition.xz - cameraPosition.xz)));
+
+		baseColor.rgb *= lerp(1.0f.xxx, float3(0.36f, 0.30f, 0.22f), 0.9f * track);
+	}
+
+	// The screen-space occlusion, joined to the material's own baked term inside the
+	// shade. A near-zero decoded vector (the half-grey "no data" encode) falls back to
+	// the surface normal inside evaluateIBL rather than being normalised into garbage.
+	const float4 gtaoValue = gtaoTexture.Load(int3(pixel, 0));
+
+	const float3 bentRaw = gtaoValue.rgb * 2.0f - 1.0f.xxx;
+	const float3 bentNormal =
+		dot(bentRaw, bentRaw) > 0.25f ? normalize(bentRaw) : float3(0.0f, 0.0f, 0.0f);
+
+	// The half-res bounce, bilinear tap doubling as the upsample.
+	const float3 ssgi =
+		ssgiTexture.SampleLevel(samplers[MV_SAMPLER_LINEAR_CLAMP], input.uv, 0.0f).rgb * ssgiStrength;
+
+	return makeOutput(shadeSurface(surface, baseColor, gtaoValue.a, bentNormal, ssgi));
 }

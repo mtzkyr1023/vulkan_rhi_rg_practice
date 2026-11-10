@@ -281,7 +281,8 @@ namespace mv::asset
 				{
 					desc.constants.baseColorFactor[c] = (f32)pbr.base_color_factor[c];
 				}
-				desc.constants.metallicFactor = (f32)pbr.metallic_factor;
+				desc.constants.metallicFactor =
+					metallicOverride_ >= 0.0f ? metallicOverride_ : (f32)pbr.metallic_factor;
 				desc.constants.roughnessFactor = (f32)pbr.roughness_factor;
 
 				desc.baseColorTexture = loadTexture(rhi, pbr.base_color_texture.texture, true, baseDirectory, textureCache);
@@ -426,26 +427,35 @@ namespace mv::asset
 				vertices.clear();
 				vertices.resize(vertexCount);
 
+				math::Vec3 primMin{ 1e30f, 1e30f, 1e30f };
+				math::Vec3 primMax{ -1e30f, -1e30f, -1e30f };
+
 				for (cgltf_size v = 0; v < vertexCount; v++)
 				{
 					f32 position[3] = { 0.0f, 0.0f, 0.0f };
 					cgltf_accessor_read_float(positionAccessor, v, position, 3);
 
 					// Baking the transform in means the draw loop needs no model matrix.
-					const math::Vec3 worldPosition = math::transformPoint(world, { position[0], position[1], position[2] });
+					// The load rotation and scale ride along here; the scale is uniform,
+					// so only the rotation touches normals below.
+					const math::Vec3 worldPosition = math::transformDirection(
+						loadRotation_,
+						math::transformPoint(world, { position[0], position[1], position[2] })) * loadScale_;
 					vertices[v].position[0] = worldPosition.x;
 					vertices[v].position[1] = worldPosition.y;
 					vertices[v].position[2] = worldPosition.z;
 
 					accumulateBounds(worldPosition, outModel.boundsMin, outModel.boundsMax);
+					accumulateBounds(worldPosition, primMin, primMax);
 
 					if (normalAccessor)
 					{
 						f32 normal[3] = { 0.0f, 1.0f, 0.0f };
 						cgltf_accessor_read_float(normalAccessor, v, normal, 3);
 
-						const math::Vec3 worldNormal = math::normalize(
-							math::transformDirection(normalTransform, { normal[0], normal[1], normal[2] }));
+						const math::Vec3 worldNormal = math::normalize(math::transformDirection(
+							loadRotation_,
+							math::transformDirection(normalTransform, { normal[0], normal[1], normal[2] })));
 
 						vertices[v].normal[0] = worldNormal.x;
 						vertices[v].normal[1] = worldNormal.y;
@@ -473,6 +483,11 @@ namespace mv::asset
 				out.material = primitive.material
 					? materials[cgltf_material_index(data, primitive.material)]
 					: materials[defaultMaterialIndex];
+				out.boundsMin = primMin;
+				out.boundsMax = primMax;
+
+				if (node.name != nullptr)
+					out.name = node.name;
 
 				// Folding the vertex offset into the indices keeps the shading pass a plain
 				// lookup into one global array, with no per-draw base to apply.
@@ -518,7 +533,10 @@ namespace mv::asset
 		rhi->uploadBuffer(outModel.indexBuffer, mergedIndices.data(), indexDesc.size);
 
 		if (retainGeometry_)
+		{
 			outModel.cpuVertices = std::move(mergedVertices);
+			outModel.cpuIndices = mergedIndices;
+		}
 
 		// Blended geometry has to come after everything it can show through. Sorting the
 		// rest by material as well keeps pipeline and bind group changes down.
@@ -597,6 +615,11 @@ namespace mv::asset
 		{
 			const cgltf_node* node = skin.joints[j];
 			SkinnedJoint& joint = outModel.joints[j];
+
+			// The node's name rides along, because IK chains are found by it: a
+			// foot is whichever joint the artist called a foot.
+			if (node->name != nullptr)
+				joint.name = node->name;
 
 			const auto parent = node->parent ? jointIndexOf.find(node->parent) : jointIndexOf.end();
 			joint.parent = parent != jointIndexOf.end() ? (s32)parent->second : -1;

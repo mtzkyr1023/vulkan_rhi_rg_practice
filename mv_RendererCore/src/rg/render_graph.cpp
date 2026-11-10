@@ -331,6 +331,11 @@ namespace mv::rg
 		Context context(*this, rhi_, cmd);
 		for (auto& pass : compiledPasses_)
 		{
+			// The stamp lands before the pass's own barriers, so the barrier
+			// cost is charged to the pass that demanded the transitions.
+			if (timestamps_)
+				rhi_->writeTimestamp(cmd, pass.handle);
+
 			emitBarriers(context, pass.textureBarriers);
 			emitBarriers(context, pass.bufferBarriers);
 
@@ -356,6 +361,10 @@ namespace mv::rg
 				}
 			}
 		}
+
+		// The closing stamp: the last pass's cost is the gap up to here.
+		if (timestamps_ && !compiledPasses_.empty())
+			rhi_->writeTimestamp(cmd, (u32)compiledPasses_.size());
 
 		// Every texture goes back to the state it was declared to start in.
 		//

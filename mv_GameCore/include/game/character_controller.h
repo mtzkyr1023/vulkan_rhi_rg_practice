@@ -40,6 +40,12 @@ namespace mv
 			// How fast velocity turns towards the wanted direction, per second. Low is
 			// ice, high is stop-on-a-dime; ten is boots on grass.
 			f32 acceleration = 10.0f;
+
+			// And how fast it dies when nothing is asked for. Deliberately much
+			// stiffer: easing INTO a run reads as weight, easing out of one reads
+			// as input that would not let go -- a released key should stop things
+			// within a step or two, not glide them a third of a second.
+			f32 deceleration = 30.0f;
 		};
 
 		// The character, riding Bullet's kinematic capsule.
@@ -74,6 +80,9 @@ namespace mv
 			void sync(PhysicsWorld& physics);
 
 			bool grounded() const { return grounded_; }
+
+			// The steering velocity, for diagnostics and speed-driven animation.
+			const math::Vec3& velocity() const { return velocity_; }
 
 			const math::Vec3& position() const { return position_; }
 

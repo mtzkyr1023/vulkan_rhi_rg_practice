@@ -315,6 +315,108 @@ namespace mv::noise
 		return fractal(desc, x + offsetX * desc.warpStrength, y + offsetY * desc.warpStrength);
 	}
 
+	f32 sampleTerrain(const NoiseDesc& desc, f32 x, f32 y)
+	{
+		// One warp for the whole composite, so the lowlands, the mountains and the mask
+		// between them fold together instead of sliding across each other.
+		f32 wx = x;
+		f32 wy = y;
+
+		if (desc.warpStrength > 0.0f)
+		{
+			NoiseDesc warp = desc;
+			warp.fractal = EFractal::eFbm;
+			warp.octaves = 2;
+			warp.frequency = desc.warpFrequency;
+			warp.warpStrength = 0.0f;
+
+			warp.seed = desc.seed + 0x51ed2701u;
+			wx += fractal(warp, x, y) * desc.warpStrength;
+
+			warp.seed = desc.seed + 0x1b56c4e9u;
+			wy += fractal(warp, x, y) * desc.warpStrength;
+		}
+
+		// Where the mountains are: a low-frequency field split into a soft mask. The
+		// smoothstep band is what gives the map both biomes -- narrower reads as a
+		// hard mountain wall, wider dissolves the lowlands entirely.
+		NoiseDesc control = desc;
+		control.fractal = EFractal::eFbm;
+		control.octaves = 3;
+		control.frequency = desc.frequency * 0.5f;
+		control.gain = 0.5f;
+		control.warpStrength = 0.0f;
+		control.seed = desc.seed + 0x3c6ef372u;
+
+		const f32 c = fractal(control, wx, wy) * 0.5f + 0.5f;
+
+		f32 m = (c - 0.38f) / (0.62f - 0.38f);
+		m = (m < 0.0f) ? 0.0f : (m > 1.0f) ? 1.0f : m;
+		m = m * m * (3.0f - 2.0f * m);
+
+		// The lowlands: the caller's own fractal (billow by default), kept gentle.
+		NoiseDesc lowlandDesc = desc;
+		lowlandDesc.warpStrength = 0.0f;
+
+		const f32 lowland = fractal(lowlandDesc, wx, wy);
+
+		// The mountains: ridged, a step higher in frequency and rougher in gain than
+		// the lowlands, so the crests keep detail the plains do not need.
+		NoiseDesc mountainDesc = desc;
+		mountainDesc.fractal = EFractal::eRidged;
+		mountainDesc.octaves = std::max(4u, desc.octaves);
+		mountainDesc.frequency = desc.frequency * 1.35f;
+		mountainDesc.gain = 0.45f;
+		mountainDesc.warpStrength = 0.0f;
+		mountainDesc.seed = desc.seed + 0x7f4a7c15u;
+
+		const f32 mountain = fractal(mountainDesc, wx, wy);
+
+		// Rolling plains, plus a mountain band that both lifts the ground and carves
+		// ridges into it. The mask scales the lift as well as the relief, so ranges
+		// rise out of the plains instead of being pasted onto them. The plains carry
+		// a small positive bias: the waterline sits at a quarter of the final range,
+		// and without the lift the normalisation drowns most of the flat land.
+		return 0.08f + lowland * 0.30f + m * (0.28f + 0.70f * mountain);
+	}
+
+	void generateTerrain(const NoiseDesc& desc, u32 width, u32 height, f32* out)
+	{
+		if (width == 0 || height == 0 || out == nullptr)
+			return;
+
+		util::parallelFor(height, [&](u32 y)
+			{
+				const f32 v = ((f32)y + 0.5f) / (f32)height;
+
+				for (u32 x = 0; x < width; x++)
+				{
+					const f32 u = ((f32)x + 0.5f) / (f32)width;
+
+					out[(size_t)y * width + x] = sampleTerrain(desc, u, v);
+				}
+			});
+
+		const size_t count = (size_t)width * height;
+
+		f32 lowest = FLT_MAX;
+		f32 highest = -FLT_MAX;
+
+		for (size_t i = 0; i < count; i++)
+		{
+			lowest = std::min(lowest, out[i]);
+			highest = std::max(highest, out[i]);
+		}
+
+		const f32 range = highest - lowest;
+
+		if (range <= 0.0f)
+			return;
+
+		for (size_t i = 0; i < count; i++)
+			out[i] = (out[i] - lowest) / range;
+	}
+
 	void generateRaw(const NoiseDesc& desc, u32 width, u32 height, f32* out)
 	{
 		if (width == 0 || height == 0 || out == nullptr)

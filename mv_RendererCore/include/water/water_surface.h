@@ -2,6 +2,7 @@
 #define _MV_WATER_SURFACE_H_
 
 #include <memory>
+#include <vector>
 
 #include "rhi/rhi.h"
 
@@ -46,13 +47,17 @@ namespace mv
 			// end of the surface.
 			f32 roughness = 0.10f;
 
-			// Metres of path over which the shallow edge fades in. This is the waterline:
-			// too small and it is a hard cut across the sand, too large and there is no
-			// shore at all.
+			// Retired with the refraction: the waterline now comes out of the absorption
+			// going to one as the path goes to zero. Kept so the constants block, which
+			// is at its 128-byte budget, does not have to be re-laid-out.
 			f32 shoreFade = 3.0f;
 
 			f32 reflectionStrength = 1.0f;
 			f32 specularStrength = 12.0f;
+
+			// How much of the Snell bend reaches the screen: 1 is the projected
+			// probe, 0 looks straight through. A master fader, like the SSR's.
+			f32 refractionStrength = 1.0f;
 
 			// How much of the screen-space reflection to lay over the cube one. The two are
 			// crossfaded by the march's own confidence, so this is a master fader rather
@@ -79,6 +84,16 @@ namespace mv
 				// The SSR march. Required: the pixel shader statically binds the texture
 				// the march writes, so there is no water without it.
 				const u32* ssr = nullptr; u32 ssrSize = 0;
+
+				// The scene-colour grab the refraction reads through. Required for the
+				// same reason as the march.
+				const u32* grab = nullptr; u32 grabSize = 0;
+
+				// The interactive ripple sim. Optional: without the pair the surface
+				// still draws, it just never reacts -- the (zeroed) field is bound to
+				// the pixel shader either way.
+				const u32* rippleInject = nullptr; u32 rippleInjectSize = 0;
+				const u32* rippleStep = nullptr; u32 rippleStepSize = 0;
 			};
 
 			bool initialize(
@@ -95,7 +110,25 @@ namespace mv
 			void advance(f32 deltaSeconds, const WaterParams& params)
 			{
 				time_ += deltaSeconds * params.waveSpeed;
+
+				// The ripple sim accumulates real time: its wave speed comes from its
+				// own step, not from how fast the ambient waves drift.
+				rippleAccumulator_ += deltaSeconds;
 			}
+
+			// Queues one splash into the ripple field: metres of footprint, metres of
+			// lift. Safe to call whether or not the sim shaders arrived.
+			void addRipple(const math::Vec3& position, f32 radius, f32 strength)
+			{
+				if (ripplesReady_)
+					pendingRipples_.push_back({ position.x, position.z, radius, strength });
+			}
+
+			bool ripplesReady() const { return ripplesReady_; }
+
+			// The inject dispatches and the fixed-rate wave steps, outside a render
+			// pass, before the pass that draws the surface.
+			void recordRipples(rhi::CommandBufferHandle cmd);
 
 			struct View
 			{
@@ -168,6 +201,57 @@ namespace mv
 
 			rhi::TextureHandle boundSsrDepth_ = INVALID_HANDLE;
 			rhi::TextureHandle boundSsrColor_ = INVALID_HANDLE;
+
+			// --- refraction grab -----------------------------------------------------
+			//
+			// The scene colour, copied by a dispatch in the pre-pass so the pixel
+			// shader can bend a ray into it while blending over the original.
+
+			rhi::BindGroupLayoutHandle grabLayout_ = INVALID_HANDLE;
+			rhi::PipelineLayoutHandle grabPipelineLayout_ = INVALID_HANDLE;
+			rhi::PipelineHandle grabPipeline_ = INVALID_HANDLE;
+			rhi::BindGroupHandle grabGroup_ = INVALID_HANDLE;
+
+			rhi::TextureHandle refractionTarget_ = INVALID_HANDLE;
+			rhi::TextureHandle boundGrabColor_ = INVALID_HANDLE;
+
+			// --- interactive ripples -------------------------------------------------
+			//
+			// A wave-equation heightfield on a world-anchored torus, ping-ponged
+			// between two buffers by a fixed-rate compute step. World-anchored means
+			// no window ever moves: a splash is written at frac(world / extent) and
+			// the pixel shader samples it back at the same place.
+
+		public:
+			// Must match ripple_common.hlsli. Power of two: the wrap is a mask.
+			static constexpr u32 kRippleResolution = 256;
+			static constexpr f32 kRippleExtent = 48.0f;
+
+		private:
+			struct Ripple
+			{
+				f32 x, z, radius, strength;
+			};
+
+			rhi::BufferHandle rippleA_ = INVALID_HANDLE;
+			rhi::BufferHandle rippleB_ = INVALID_HANDLE;
+
+			rhi::BindGroupLayoutHandle rippleLayout_ = INVALID_HANDLE;
+			rhi::PipelineLayoutHandle ripplePipelineLayout_ = INVALID_HANDLE;
+			rhi::PipelineHandle rippleInjectPipeline_ = INVALID_HANDLE;
+			rhi::PipelineHandle rippleStepPipeline_ = INVALID_HANDLE;
+			rhi::BindGroupHandle rippleGroup_ = INVALID_HANDLE;
+
+			std::vector<Ripple> pendingRipples_;
+
+			// Which buffer holds the newest heights, and the fixed-step clock: the
+			// sim runs at 60 Hz however fast the frames come, or the wave speed and
+			// the damping would both be framerate.
+			u32 rippleFlip_ = 0;
+			f32 rippleAccumulator_ = 0.0f;
+
+			bool rippleFirstFrame_ = true;
+			bool ripplesReady_ = false;
 
 			f32 time_ = 0.0f;
 

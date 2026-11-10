@@ -32,7 +32,11 @@ struct WaterConstants
 	float  sunIntensity;
 	float  iblIntensity;
 	float  waveScale;
-	float  _waterPad0;
+
+	// Two values in one float, because the block is at its 128-byte budget:
+	// the refraction strength in [0, 1], plus 2 when the current ripple buffer
+	// is B rather than A. Decode: useB = value >= 1.5, strength = value - 2*useB.
+	float  flipRefractPack;
 
 	// What the water absorbs per metre of path, per channel. Red first, which is why deep
 	// water is blue.
@@ -47,8 +51,8 @@ struct WaterConstants
 	float  depthLinearA;
 	float  depthLinearB;
 
-	// Metres of path over which the shallow edge fades in, and how far the reflection is
-	// allowed to be trusted.
+	// Retired (the refraction made the waterline continuous by itself); kept so the
+	// 128-byte layout stands. The next field is how far the reflection is trusted.
 	float  shoreFade;
 	float  reflectionStrength;
 	float  specularStrength;

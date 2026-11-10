@@ -252,6 +252,17 @@ namespace mv
 			const std::vector<RGTexture>& textures() const { return textures_; }
 			const std::vector<RGBuffer>& buffers() const { return buffers_; }
 
+			// Introspection for the graph viewer: the declared passes and what the
+			// compile turned them into (barriers included). Valid after compile()
+			// until the graph goes away.
+			const std::vector<RenderPass>& passes() const { return passes_; }
+			const std::vector<CompiledPass>& compiledPasses() const { return compiledPasses_; }
+
+			// GPU timestamps around every pass when the RHI supports them: slot i
+			// lands just before pass i's barriers, one more after the last pass,
+			// so pass i's cost is slot[i+1] - slot[i], its own barriers included.
+			void setTimestampsEnabled(bool enabled) { timestamps_ = enabled; }
+
 		private:
 			void allocate();
 
@@ -267,6 +278,8 @@ namespace mv
 			std::vector<RenderPass> passes_;
 
 			std::vector<CompiledPass> compiledPasses_;
+
+			bool timestamps_ = false;
 		};
 	}
 

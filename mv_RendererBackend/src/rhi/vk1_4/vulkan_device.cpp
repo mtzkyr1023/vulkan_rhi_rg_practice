@@ -242,6 +242,10 @@ namespace mv::backend::vk1_4
 		// The streaming feedback buffer is written by a fragment shader, which D3D12 allows
 		// unconditionally but Vulkan gates behind this.
 		enabledFeatures.features.fragmentStoresAndAtomics = VK_TRUE;
+		// The shadow pipelines clamp casters between the light and the cascade slice
+		// onto the near plane instead of clipping them; D3D12 spells the same thing
+		// DepthClipEnable = FALSE, which needs no feature bit.
+		enabledFeatures.features.depthClamp = VK_TRUE;
 
 		ci.pNext = &enabledFeatures;
 

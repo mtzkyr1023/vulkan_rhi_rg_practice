@@ -90,6 +90,9 @@ namespace mv
 
 				rhi::CommandBufferHandle getCurrentCommandBuffer() const override;
 
+				void writeTimestamp(rhi::CommandBufferHandle cmd, u32 slot) override;
+				u32 readTimestamps(f64* outMs, u32 capacity) override;
+
 				void freeImage(rhi::TextureHandle handle) override;
 				void freeBuffer(rhi::BufferHandle handle) override;
 
@@ -171,6 +174,14 @@ namespace mv
 
 				// Lazily built on the first indirect draw; interprets plain draw arguments.
 				wrl::ComPtr<ID3D12CommandSignature> drawSignature_;
+
+				// GPU timestamps: one heap holding framesInFlight rings of
+				// kMaxTimestamps slots, resolved into the readback buffer at
+				// endFrame; per-slot counts remember how many each frame stamped.
+				wrl::ComPtr<ID3D12QueryHeap> timestampHeap_;
+				wrl::ComPtr<ID3D12Resource> timestampReadback_;
+				std::vector<u32> timestampCounts_;
+				u64 timestampFrequency_ = 0;
 
 				types::u32 currentFrame_ = 0;
 			};

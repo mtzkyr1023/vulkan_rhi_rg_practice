@@ -13,4 +13,13 @@
     <BuildDependency Project="mv_RendererCore/mv_RendererCore.vcxproj" />
     <BuildDependency Project="mv_GameCore/mv_GameCore.vcxproj" />
   </Project>
+  <Project Path="tank_editor/tank_editor.vcxproj" Id="a4f2b8d1-7c3e-4f60-9a15-6d02e58c41b7">
+    <BuildDependency Project="mv_RendererCore/mv_RendererCore.vcxproj" />
+  </Project>
+  <Project Path="particle_editor/particle_editor.vcxproj" Id="c7e91f24-58ab-4d3e-b062-4f9a72c81d35">
+    <BuildDependency Project="mv_RendererCore/mv_RendererCore.vcxproj" />
+  </Project>
+  <Project Path="terrain_editor/terrain_editor.vcxproj" Id="a3d47e02-6b1c-49e5-9a7d-2f80c5b91e44">
+    <BuildDependency Project="mv_RendererCore/mv_RendererCore.vcxproj" />
+  </Project>
 </Solution>

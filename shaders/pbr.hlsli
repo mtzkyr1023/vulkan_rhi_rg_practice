@@ -86,7 +86,11 @@ float3x3 cotangentFrame(float3 N, float3 dp1, float3 dp2, float2 duv1, float2 du
 	float3 T = dp2perp * duv1.x + dp1perp * duv2.x;
 	float3 B = dp2perp * duv1.y + dp1perp * duv2.y;
 
-	float invmax = rsqrt(max(dot(T, T), dot(B, B)));
+	// The floor matters: a mesh with no uv parameterisation (constant zero uvs)
+	// gives T = B = 0, and rsqrt(0) times that zero is NaN in every lane -- which
+	// then eats the normal, the NdotL and the whole shade. Clamped, the frame
+	// degenerates to (0, 0, N) and a flat normal map falls through to N exactly.
+	float invmax = rsqrt(max(max(dot(T, T), dot(B, B)), 1e-20f));
 
 	return float3x3(T * invmax, B * invmax, N);
 }
@@ -119,7 +123,11 @@ float4 sampleBaseColor(SurfaceInput surface)
 		* surface.material.baseColorFactor;
 }
 
-float4 shadeSurface(SurfaceInput surface, float4 baseColor)
+// screenAO / bentNormal / ssgi: the screen-space GI terms, supplied by the
+// visibility resolve and defaulted to "no effect" for the forward paths.
+float4 shadeSurface(SurfaceInput surface, float4 baseColor,
+	float screenAO = 1.0f, float3 bentNormal = float3(0.0f, 0.0f, 0.0f),
+	float3 ssgi = float3(0.0f, 0.0f, 0.0f))
 {
 	GpuMaterial material = surface.material;
 
@@ -133,6 +141,68 @@ float4 shadeSurface(SurfaceInput surface, float4 baseColor)
 
 	float occlusion = sampleVirtual(material.occlusionTexture, surface.uv, surface.uvDdx, surface.uvDdy).r;
 	occlusion = lerp(1.0f, occlusion, material.occlusionStrength);
+
+	// The tiling detail overlay: per-metre texture on top of a macro map whose
+	// texels span metres. Grey-centred, so the multiply is neutral on average --
+	// and because the noise's own mips converge back to grey, the effect fades
+	// itself out with distance instead of shimmering on the horizon.
+	// The detail normal's tangent-space xy, accumulated in the block below and
+	// folded into the normal map's own sample further down. Zero when the
+	// material has no detail overlay -- and zero again at distance, because the
+	// packed channels' mips converge back to half grey.
+	float2 detailNormal = 0.0f.xx;
+
+	if (material.detailTiling > 0.0f)
+	{
+		const float4 detail = sampleVirtual(
+			material.detailTexture,
+			surface.uv * material.detailTiling,
+			surface.uvDdx * material.detailTiling,
+			surface.uvDdy * material.detailTiling);
+
+		// A middle octave between the fine repeat and the big gradation: the
+		// same texture at a sixth of the frequency, folded straight into the
+		// fine layer as a grey-centred offset. Every 2.5m repeat now sits on a
+		// different stretch of this 15m pattern, so no two repeats come out
+		// identical -- which is what actually kills the verbatim tiling.
+		const float midTiling = material.detailTiling / 6.0f;
+
+		const float4 mid = sampleVirtual(
+			material.detailTexture,
+			surface.uv * midTiling,
+			surface.uvDdx * midTiling,
+			surface.uvDdy * midTiling);
+
+		const float blendedDetail = saturate(detail.r + (mid.r - 0.5f) * 0.7f);
+
+		// The packed detail normal, fine layer leading and the mid layer riding
+		// under it at half strength: the surface's centimetre bumps and its
+		// metre-scale undulation, both gone at the distance their mips grey out.
+		detailNormal = ((detail.ba * 2.0f - 1.0f) + (mid.ba * 2.0f - 1.0f) * 0.5f) * 0.75f;
+
+		// And the same texture again at a twenty-fourth of the frequency: soft
+		// patches tens of metres across. The stipple's own strength drifts from
+		// patch to patch, and a large-scale light/dark gradation rides
+		// underneath it, far past the distance where the fine layer has faded
+		// to grey.
+		const float macroTiling = material.detailTiling / 24.0f;
+
+		const float3 macro = sampleVirtual(
+			material.detailTexture,
+			surface.uv * macroTiling,
+			surface.uvDdx * macroTiling,
+			surface.uvDdy * macroTiling).rgb;
+
+		const float detailAmount = saturate(0.4f + 0.2f * macro.g);
+
+		baseColor.rgb *= lerp(1.0f, blendedDetail * 2.0f, detailAmount);
+		baseColor.rgb *= 0.82f + 0.36f * macro.r;
+
+		roughness = saturate(roughness
+			* (0.7f + 0.6f * detail.g)
+			* (0.9f + 0.2f * mid.g)
+			* (0.85f + 0.3f * macro.r));
+	}
 
 	float3 emissive = sampleVirtual(material.emissiveTexture, surface.uv, surface.uvDdx, surface.uvDdy).rgb * material.emissiveFactor;
 
@@ -148,6 +218,11 @@ float4 shadeSurface(SurfaceInput surface, float4 baseColor)
 
 	float3 tangentNormal = sampleVirtual(material.normalTexture, surface.uv, surface.uvDdx, surface.uvDdy).rgb * 2.0f - 1.0f;
 	tangentNormal.xy *= material.normalScale;
+
+	// The detail normal rides on top of the macro map's: an offset in the same
+	// tangent frame, so the ground's baked slopes keep their say and the detail
+	// only roughens them.
+	tangentNormal.xy += detailNormal;
 
 	float3x3 TBN = cotangentFrame(geometricNormal, surface.positionDdx, surface.positionDdy, surface.uvDdx, surface.uvDdy);
 	float3 N = normalize(mul(tangentNormal, TBN));
@@ -191,7 +266,8 @@ float4 shadeSurface(SurfaceInput surface, float4 baseColor)
 	// specular from the roughness-prefiltered sky. This replaces the constant ambient that
 	// stood in for it, so a surface facing the sky is now brighter than one facing the
 	// ground rather than both receiving the same grey.
-	float3 ambient = evaluateIBL(N, V, F0, diffuseColor, roughness, occlusion);
+	float3 ambient = evaluateIBL(
+		N, V, F0, diffuseColor, roughness, occlusion, surface.worldPosition, screenAO, bentNormal, ssgi);
 
 	float3 color = direct * occlusion + ambient + emissive;
 

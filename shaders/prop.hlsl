@@ -21,7 +21,11 @@ struct PropConstants
 	row_major float4x4 model;
 
 	uint materialIndex;
-	float3 _propPad;
+
+	// A uv offset for the whole draw: what makes a tank track's surface crawl
+	// while the mesh stands still. Zero everywhere else.
+	float2 uvScroll;
+	float _propPad;
 };
 
 #ifdef MV_TARGET_VULKAN
@@ -58,7 +62,7 @@ VSOutput VSMain(VSInput input)
 	// stands in for is the same matrix up to the normalize.
 	output.normal = normalize(mul(input.normal, (float3x3)prop.model));
 
-	output.uv = input.uv;
+	output.uv = input.uv + prop.uvScroll;
 
 	return output;
 }

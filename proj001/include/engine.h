@@ -24,6 +24,11 @@
 #include "props/skinned_prop_renderer.h"
 #include "voxel/sculpt_volume.h"
 #include "voxel/sculpt_gpu.h"
+#include "fx/particle_system.h"
+#include "fx/track_marks.h"
+#include "gi/gtao.h"
+#include "gi/probe_grid.h"
+#include "gi/ssgi.h"
 #include "anim/animator.h"
 #include "debug/debug_line_renderer.h"
 
@@ -39,6 +44,7 @@
 
 #include <unordered_map>
 #include "util/noise.h"
+#include "util/belt_path.h"
 
 #include <Windows.h>
 
@@ -57,6 +63,21 @@ public:
 	{
 		pendingWidth_ = width;
 		pendingHeight_ = height;
+	}
+
+	// Raw mouse motion from WM_INPUT, accumulated until the frame consumes it.
+	// Device counts, not pixels: no pointer acceleration, no screen edges.
+	// A real motion (button-only WM_INPUT arrives as 0,0) marks the device as
+	// relative-capable, which permanently retires the captured-mode cursor
+	// drift fallback: the same movement reaches the cursor immediately but the
+	// raw queue a frame later, and counting both reads as doubled sensitivity.
+	void addRawMouseDelta(long dx, long dy)
+	{
+		rawMouseDeltaX_ += dx;
+		rawMouseDeltaY_ += dy;
+
+		if (dx != 0 || dy != 0)
+			rawMouseSeen_ = true;
 	}
 
 
@@ -97,8 +118,40 @@ private:
 	// Regenerates the heightmap, the mesh and the baked maps from the current parameters.
 	void rebuildTerrain();
 
+	// --- edited terrain (authored in terrain_editor.exe) ----------------------
+
+	// The edited heights, re-derived: same plumbing as rebuildTerrain but the
+	// heightmap is taken as it stands instead of regenerated from noise.
+	void rebuildTerrainFromEdit();
+
+	// Loads an .hmap the terrain editor saved; "default" is tried at startup.
+	bool loadTerrainHeightmap(const std::string& name);
+
 	// Copies the heightmap into the buffer the grass vertex shader plants blades from.
 	void uploadGrassHeightField();
+
+	// Sprinkles trees and rocks over the land, once the ground can be sampled.
+	void scatterDecorations();
+
+	// The stand-in tank: five boxes in two materials, built straight into the
+	// prop slot. Fills the whole tank asset seam.
+	bool buildBoxTank();
+
+	// Derives the split collision from the seam's primitive lists.
+	void buildTankCollisionParts();
+
+	// The tracks as individual links on a closed belt path fitted around the
+	// wheel circles. Builds the path, the link mesh and the parked pose; the
+	// baked track primitives are hidden once this is ready.
+	bool buildTrackLinks();
+
+	// One link's model-space transform at belt distance s. sag lets the bottom
+	// run follow the suspension travel of the nearest road wheel.
+	mv::math::Mat4 trackLinkLocal(mv::types::f32 s, mv::types::u32 side, bool sag) const;
+
+	// Re-poses the driven tank's links from the belt distance the hull has
+	// actually rolled, with the bottom-run sag.
+	void updateDrivenTrackLinks();
 
 	// Game state transitions with their side effects: entering play drops the
 	// character to the ground under the camera, leaving it returns the fly camera.
@@ -219,7 +272,10 @@ private:
 	// The sun drives the sky, the shadows and the irradiance together, so it is steered
 	// from here rather than being a constant buried in the frame setup.
 	float sunAzimuth_ = 2.3f;
-	float sunElevation_ = 0.9f;
+	// Mid-morning rather than near-noon: at 0.9 a tank's shadow was two hidden
+	// metres under its own hull; at 0.65 everything standing throws a shadow
+	// long enough to actually read.
+	float sunElevation_ = 0.65f;
 
 	// Baking costs tens of milliseconds, so it happens when the sun moves rather than
 	// every frame.
@@ -346,6 +402,21 @@ private:
 	mv::types::f32 foxScale_ = 1.0f;
 	mv::types::f32 foxSpeedScale_ = 1.0f;
 
+	// Foot IK: the four leg chains, found by joint name after the load, and the
+	// switch that pins paws to the terrain after each animation update.
+	struct FoxLegChain
+	{
+		mv::types::s32 upper = -1;
+		mv::types::s32 mid = -1;
+		mv::types::s32 end = -1;
+	};
+
+	FoxLegChain foxLegs_[4];
+	bool foxFootIk_ = true;
+
+	// Draw the GI probe grid as lit balls, coloured by their stored irradiance.
+	bool giProbeDebug_ = false;
+
 	// The carvable ground: a grid of marching-cubes chunks laid over the terrain
 	// around the first play spawn, each initialised from the heightfield so the
 	// world can be dug anywhere inside the region. One SculptVolume per chunk is
@@ -377,6 +448,25 @@ private:
 	// The GPU mesh path for the same density: compute marching cubes into an
 	// append buffer, drawn indirect. The CPU mesh stays behind it for Bullet.
 	mv::voxel::SculptGpu sculptGpu_;
+
+	// GPU particles: bursts queued by gameplay (digs, impacts, splashes, feet),
+	// simulated and drawn without the CPU ever meeting a particle.
+	mv::fx::ParticleSystem particles_;
+
+	// Screen-space ambient occlusion feeding the resolve pass -- GI stage one.
+	mv::gi::Gtao gtao_;
+	mv::gi::Gtao::Params gtaoParams_;
+
+	// The irradiance probe grid -- GI stage two. Its buffer lives in the scene
+	// set, so every shading pass crossfades to it near the camera.
+	mv::gi::ProbeGrid probeGrid_;
+	float giStrength_ = 1.0f;
+
+	// Screen-space one-bounce diffuse -- GI stage three. Marches the depth
+	// buffer, gathers from a lit-colour history, feeds the resolve pass.
+	mv::gi::Ssgi ssgi_;
+	float ssgiStrength_ = 1.0f;
+	mv::types::f32 frameDeltaSeconds_ = 0.016f;
 
 	// Continuous deformation: the carved shape resampled through a travelling wave
 	// and re-marched every frame, entirely on the GPU. Visual only -- the physics
@@ -416,14 +506,28 @@ private:
 
 	static constexpr mv::types::u32 kPropHelmet = 0;
 	static constexpr mv::types::u32 kPropBox = 1;
+	static constexpr mv::types::u32 kPropTank = 2;
+	static constexpr mv::types::u32 kPropTree = 3;
+	static constexpr mv::types::u32 kPropPine = 4;
+	static constexpr mv::types::u32 kPropRock = 5;
 
-	PropAsset propAssets_[2];
+	PropAsset propAssets_[6];
 	mv::props::PropRenderer propRenderer_;
 
 	// The helmet's centred vertex positions, kept for building its convex hull, and
 	// the box's half extents measured from its own bounds.
 	std::vector<mv::types::f32> helmetHullPoints_;
 	mv::math::Vec3 boxHalfExtents_{ 0.5f, 0.5f, 0.5f };
+	mv::math::Vec3 tankHalfExtents_{ 1.0f, 1.0f, 1.0f };
+
+	// The tanks are placed on the first entry into play, once: they are heavy
+	// bodies, and respawning a parked platoon every ENTER would stack them.
+	bool tanksPlaced_ = false;
+
+	// Trees and rocks scattered over the terrain, once, when the ground sampler
+	// first exists. Visual only -- no bodies -- so a terrain rebuild leaves them
+	// hovering over the old surface; the rebuild is a debug lever, they stay.
+	bool decorationsPlaced_ = false;
 
 	// What the play-mode aim ray last landed on, for the UI readout.
 	mv::game::RayHit aimHit_{};
@@ -448,6 +552,258 @@ private:
 
 	// Footsteps by stride: distance walked while grounded since the last step sound.
 	mv::types::f32 footstepDistance_ = 0.0f;
+
+	// Metres of underwater walking since the last wake ripple.
+	mv::types::f32 wadeDistance_ = 0.0f;
+
+	// Tank-style play: A/D turn this heading, W/S drive along it, and the
+	// camera hangs behind it in third person -- which is also where the GI
+	// around the avatar finally becomes something you can watch.
+	mv::types::f32 characterYaw_ = 0.0f;
+
+	bool thirdPerson_ = true;
+	mv::types::f32 thirdPersonDistance_ = 6.0f;
+
+	// Where the chase camera looks, metres above the feet: lower than the eye
+	// height so the view hugs the ground instead of craning over the avatar.
+	mv::types::f32 thirdPersonHeight_ = 1.2f;
+
+	// The tank body being driven; invalid means on foot. F toggles, nearest hull.
+	mv::game::BodyHandle drivenTank_ = mv::game::kInvalidBody;
+
+	// The turret's aim relative to the hull, chasing the camera's yaw, and the
+	// trigger cooldown. Only the driven tank's turret ever leaves zero.
+	mv::types::f32 turretYaw_ = 0.0f;
+	mv::types::f32 fireCooldown_ = 0.0f;
+
+	// Live cannon shells: invisible sphere bodies trailed by particles; the
+	// generic contact path supplies the impact puff and the clonk.
+	struct Shell
+	{
+		mv::game::BodyHandle body = mv::game::kInvalidBody;
+		mv::types::f32 age = 0.0f;
+	};
+
+	std::vector<Shell> shells_;
+
+	// --- the tank asset seam ---------------------------------------------------
+	//
+	// Everything the gameplay needs to know about "a tank" as a visual: which
+	// primitives are hull and which ride the turret ring, where that ring's axis
+	// stands in model space, and where the muzzle is relative to the body's
+	// centre. Two builders fill it: buildBoxTank() (the current stand-in, five
+	// grey-green boxes) and the Tank.glb loader branch (kUseTankModelFile) -- a
+	// bespoke model later just means flipping the flag or extending the loader
+	// branch, the driving/turret/fire code never changes.
+	static constexpr bool kUseTankModelFile = true;
+
+	std::vector<mv::types::u32> tankTurretPrims_;
+	std::vector<mv::types::u32> tankHullPrims_;
+	mv::math::Vec3 tankTurretPivot_{ 0.0f, 0.0f, 0.0f };
+
+	// Muzzle offsets from the body centre: metres up, metres along the facing.
+	mv::types::f32 tankMuzzleHeight_ = 0.8f;
+	mv::types::f32 tankMuzzleLength_ = 4.0f;
+
+	// The collision, split to fit: hull slab, turret box, gun bar. Derived from
+	// the same primitive lists as the visuals, so any model that fills the seam
+	// gets a fitted compound for free.
+	std::vector<mv::game::PhysicsWorld::BoxPart> tankCollisionParts_;
+
+	// Road wheels: one primitive each, spun in place while driving, riding the
+	// visual suspension. A model without them just leaves the lists empty.
+	std::vector<mv::types::u32> tankWheelPrims_;
+	std::vector<mv::math::Vec3> tankWheelCenters_;
+	mv::types::f32 tankWheelRadius_ = 0.42f;
+	mv::types::f32 tankWheelSpin_ = 0.0f;
+
+	// Drive sprockets and idlers: fixed to the hull -- no suspension travel --
+	// and spun at the track's speed over their own radius, which differs from
+	// the road wheels'. Both also join the belt fit with that radius.
+	std::vector<mv::types::u32> tankSprocketPrims_;
+	std::vector<mv::math::Vec3> tankSprocketCenters_;
+	mv::types::f32 tankSprocketRadius_ = 0.42f;
+	mv::types::f32 tankSprocketSpin_ = 0.0f;
+
+	std::vector<mv::types::u32> tankIdlerPrims_;
+	std::vector<mv::math::Vec3> tankIdlerCenters_;
+	mv::types::f32 tankIdlerRadius_ = 0.42f;
+	mv::types::f32 tankIdlerSpin_ = 0.0f;
+
+	// Track primitives get a uv scroll instead of a spin: the surface crawls
+	// over the standing loop, which is what a moving track looks like. This is
+	// the fallback for when the link belt below could not be built.
+	std::vector<mv::types::u32> tankTrackPrims_;
+	mv::types::f32 tankTrackScroll_ = 0.0f;
+
+	// --- track links ---------------------------------------------------------
+	//
+	// The belt as geometry: a closed path around the wheel circles (convex hull
+	// of the centres, offset outward by the wheel radius), sampled uniformly by
+	// arc length, and one rigid link instanced per spacing along it. Links
+	// advance by the metres the hull has actually rolled, so the loop visibly
+	// circulates; the bottom run additionally follows the suspension.
+
+	// One uniform sample of the belt: position in the side profile plane and
+	// the unit tangent, kept as a vector so interpolation never wraps an angle.
+	struct TrackPathPoint { mv::types::f32 x, y, tx, ty; };
+
+	// Everything the tankmeta can tune about the belt; the defaults are the
+	// hand-tuned tiger values, so a meta without track keys changes nothing.
+	struct TrackTuning
+	{
+		mv::types::f32 pitch = 0.27f;          // link spacing along the belt
+		mv::types::f32 clearance = 0.05f;      // belt radius = wheel radius + this
+		mv::types::f32 linkFill = 0.84f;       // plate length as a fraction of pitch
+		mv::types::f32 linkThickness = 0.07f;  // plate full thickness
+		mv::types::f32 trackWidth = 0.0f;      // full width; 0 derives from the model
+		mv::types::f32 color[3] = { 0.30f, 0.30f, 0.31f };
+
+		// Explicit path control circles (profile-plane x, y, radius). Two or
+		// more replace the wheel-derived fit entirely -- return rollers and
+		// odd sprocket radii become possible.
+		std::vector<mv::util::BeltCircle> beltPoints;
+	};
+
+	TrackTuning tankTrackTuning_;
+
+	// A primitive the meta marked "link": its mesh replaces the procedural
+	// plate as the instanced link. -1 keeps the procedural one.
+	int tankLinkTemplatePrim_ = -1;
+
+	std::vector<TrackPathPoint> tankTrackPath_;
+	mv::types::f32 tankTrackPathLength_ = 0.0f;
+	mv::types::f32 tankLinkSpacing_ = 0.0f;
+	mv::types::u32 tankLinkCount_ = 0;             // per side
+	mv::types::f32 tankTrackSideZ_[2] = { 0.0f, 0.0f };
+	mv::types::f32 tankTrackHalfWidth_ = 0.25f;
+	mv::types::f32 tankAxleY_ = 0.0f;
+	bool tankLinksReady_ = false;
+
+	// The gun group: barrel and mantlet primitives ride the turret's yaw plus
+	// their own elevation about the gun pivot (model Z axis at the trunnions).
+	std::vector<mv::types::u32> tankBarrelPrims_;
+	std::vector<mv::types::u32> tankMantletPrims_;
+	mv::math::Vec3 tankGunPivot_{ 0.0f, 0.0f, 0.0f };
+
+	// Elevation, radians, positive up. Laid only after the traverse finishes.
+	mv::types::f32 gunPitch_ = 0.0f;
+
+	// The gunner's sight: entered automatically once the traverse settles,
+	// left with LShift. While in it the gun tracks the camera continuously.
+	// Height above the turret ring and view-forward offset come from the
+	// editor's sidecar when it names them.
+	bool gunView_ = false;
+	bool gunViewShiftWasDown_ = false;
+	mv::types::f32 tankSightHeight_ = 0.85f;
+	mv::types::f32 tankSightDistance_ = 1.2f;
+	mv::types::f32 tankSightSide_ = 0.0f;    // gunner's right; negative = left
+
+	// --- render graph viewer --------------------------------------------------
+	// A per-frame snapshot of what the graph compiled: passes in execution
+	// order with their accesses and barrier counts, resources with their
+	// lifetimes. Strings and a few dozen entries -- cheap enough to take
+	// every frame, which is also what keeps the GPU timings continuous.
+
+	struct GraphSnapAccess
+	{
+		mv::types::u32 resource = 0;   // index into the matching resource list
+		mv::types::u8 usage = 0;       // ERGTextureUsage / ERGBufferUsage
+		bool isBuffer = false;
+	};
+
+	struct GraphSnapPass
+	{
+		std::string name;
+		std::vector<GraphSnapAccess> accesses;
+		mv::types::u32 barriers = 0;
+		float gpuMs = -1.0f;           // negative = no timing this frame
+	};
+
+	struct GraphSnapResource
+	{
+		std::string name;
+		bool imported = false;
+		mv::types::u32 width = 0;
+		mv::types::u32 height = 0;
+		int format = -1;               // ERGFormat, -1 for imported/unknown
+		mv::types::u32 firstUse = mv::INVALID_HANDLE;
+		mv::types::u32 lastUse = mv::INVALID_HANDLE;
+		mv::rhi::TextureHandle physical = mv::INVALID_HANDLE;
+		mv::types::u8 endUsage = 0;    // state after the frame, for the preview
+	};
+
+	void captureGraphSnapshot(const mv::rg::RenderGraph& rg);
+	void drawGraphTab();
+	void initializeGraphPreview();
+
+	std::vector<GraphSnapPass> graphSnapPasses_;
+	std::vector<GraphSnapResource> graphSnapTextures_;
+	std::vector<GraphSnapResource> graphSnapBuffers_;
+	bool graphTimings_ = true;
+
+	// The fullscreen resource preview: selected by name (indices change per
+	// frame), drawn as its own pass just before the UI.
+	std::string graphPreviewName_;
+	bool graphPreviewDepth_ = false;
+	float graphPreviewScale_ = 1.0f;
+	mv::rhi::PipelineLayoutHandle graphPreviewLayout_ = mv::INVALID_HANDLE;
+	mv::rhi::BindGroupLayoutHandle graphPreviewGroupLayout_ = mv::INVALID_HANDLE;
+	mv::rhi::PipelineHandle graphPreviewPipeline_ = mv::INVALID_HANDLE;
+	std::vector<mv::rhi::BindGroupHandle> graphPreviewGroups_;
+
+	// The decorations' static collision bodies (trunk poles and rock boxes),
+	// owned here rather than on the entities: a body on an entity means "draw
+	// from the body", and these are unscaled stand-ins that must not be drawn.
+	std::vector<mv::game::BodyHandle> decorationBodies_;
+
+	// Track marks: the imprint field the belts stamp the ground with, and the
+	// per-side chain state -- last stamped contact point and belt metres so far,
+	// which keeps the plate pattern phase-continuous from segment to segment.
+	mv::fx::TrackMarks trackMarks_;
+	mv::math::Vec3 tankTrackMarkLocal_[2]{};       // contact mid, model local
+	mv::math::Vec3 tankTrackMarkPrev_[2]{};        // world, last stamped
+	mv::types::f32 tankTrackMarkAlong_[2] = { 0.0f, 0.0f };
+	bool tankTrackMarkValid_ = false;
+
+	mv::asset::Model tankLinkModel_;
+	std::vector<mv::math::Mat4> tankLinkStatic_;   // both sides, belt at rest
+	std::vector<mv::math::Mat4> tankLinkDriven_;   // rebuilt per frame while driving
+
+	// The resting belt baked whole -- parked tanks draw their tracks in one
+	// call instead of a hundred; only the driven tank pays per link.
+	mv::asset::Model tankBeltModel_;
+	mv::types::f32 tankTrackDistance_ = 0.0f;      // metres the belt has run
+
+	// Everything that is not a track, for drawing a linked tank's base model.
+	std::vector<mv::types::u32> tankNonTrackPrims_;
+
+	// The wheels of each side by model x, for the bottom-run sag lookup:
+	// (x, index into tankWheelOffsets_). [0] is +z, [1] is -z.
+	std::vector<std::pair<mv::types::f32, mv::types::u32>> tankSideWheels_[2];
+
+	// Suspension: a small underdamped spring per wheel, chasing the terrain
+	// height under its own axle. Offset is metres of world-vertical travel.
+	std::vector<mv::types::f32> tankWheelOffsets_;
+	std::vector<mv::types::f32> tankWheelVelocities_;
+
+	// Eased drive commands feeding the raycast vehicle's engine: throttle in
+	// [-0.5, 1] and turn in [-1, 1], ramped so key taps read as nudges.
+	mv::types::f32 tankSpeedSmooth_ = 0.0f;
+	mv::types::f32 tankTurnSmooth_ = 0.0f;
+
+	// The traverse angle the collision's turret children were last posed at,
+	// so the compound is only touched when the aim actually moved.
+	mv::types::f32 tankCollisionYawApplied_ = 0.0f;
+
+	// The day cycle: the sun sweeps a full circle of azimuth per day, dipping to
+	// a grazing elevation for the night half. Direct light, shadows and the
+	// analytic sun disc follow every frame; the baked sky and its SH re-bake on
+	// a throttle, which is the only part anyone could see step.
+	bool dayCycle_ = false;
+	mv::types::f32 dayLengthMinutes_ = 10.0f;
+	mv::types::f32 dayPhase_ = 0.25f;
+	mv::types::f32 environmentRebakeTimer_ = 0.0f;
 	mv::math::Vec3 prevPlayerPosition_{ 0.0f, 0.0f, 0.0f };
 	bool prevGrounded_ = false;
 
@@ -470,14 +826,17 @@ private:
 	mv::noise::NoiseDesc terrainNoise_ = []
 	{
 		mv::noise::NoiseDesc desc{};
-		desc.basis = mv::noise::EBasis::ePerlin;
+		desc.basis = mv::noise::EBasis::eValue;
 		desc.fractal = mv::noise::EFractal::eBillow;
-		desc.frequency = 2.5f;
+
+		// 4x the old 2.5, matching the 4x world side: features keep their
+		// physical size, the map just holds sixteen times more of them.
+		desc.frequency = 10.0f;
 		desc.octaves = 7;
 		desc.lacunarity = 2.05f;
-		desc.gain = 0.5f;
+		desc.gain = 0.2f;
 		desc.warpStrength = 0.22f;
-		desc.warpFrequency = 1.6f;
+		desc.warpFrequency = 6.4f;
 		desc.seed = 20250823;
 		return desc;
 	}();
@@ -503,6 +862,50 @@ private:
 	// World units per second, scaled to the model so it works for a helmet and a cathedral.
 	float cameraSpeed_ = 1.0f;
 
+	// Radians of look per pixel of mouse. On the panel next to Speed, because
+	// "the mouse feels heavy" is as often this as it is latency.
+	// Radians per raw count (or cursor pixel on the fallback paths). Raw counts
+	// from a high-DPI mouse come far denser than ballistics-limited cursor
+	// pixels ever did, so the default sits low; the Look speed slider tunes it.
+	float mouseSensitivity_ = 0.003f;
+
+	// Which source fed the look last frame, for the on-screen diagnostic:
+	// 0 none, 1 raw, 2 cursor drift, 3 ImGui delta.
+	int lookSourceDiag_ = 0;
+
+	// DBWIN dump of held keys and walk speed while inputs are active -- the
+	// one-line answer to "is the game still seeing that key as down".
+	bool inputDiag_ = false;
+
+	// True from an RMB press that landed on the viewport until the release:
+	// the camera-look latch, decided at the press rather than re-tested against
+	// the UI hover every frame.
+	bool cameraLooking_ = false;
+
+	// This frame's raw mouse motion (WM_INPUT), consumed and zeroed by the
+	// camera. Raw counts bypass Windows pointer acceleration entirely.
+	long rawMouseDeltaX_ = 0;
+	long rawMouseDeltaY_ = 0;
+
+	// The caret key (JIS ^) toggles the debug panel. Panel open: free cursor,
+	// UI clickable, RMB-latch look. Panel hidden: FPS mode -- the cursor is
+	// hidden and warped to centre every frame, and the camera looks with no
+	// button held.
+	bool debugPanelOpen_ = true;
+	bool caretWasDown_ = false;
+	bool cursorHidden_ = false;
+
+	// True once any relative raw motion has arrived: the device speaks raw,
+	// and the drift fallback would only ever double-count it.
+	bool rawMouseSeen_ = false;
+
+	// The drift fallback differences successive cursor positions (an absolute
+	// device re-asserts itself after any warp, so offset-from-centre would
+	// re-apply forever); armed only from the second captured frame on, and
+	// the last position is the difference's anchor.
+	bool capturedDriftArmed_ = false;
+	POINT capturedCursorLast_{ 0, 0 };
+
 	float cameraNear_ = 0.01f;
 	float cameraFar_ = 100.0f;
 
@@ -520,8 +923,8 @@ private:
 
 	HWND hwnd_ = nullptr;
 
-	mv::types::u32 width_ = 1280;
-	mv::types::u32 height_ = 720;
+	mv::types::u32 width_ = 1600;
+	mv::types::u32 height_ = 900;
 
 	// The size the window most recently became, applied at the top of the next frame.
 	mv::types::u32 pendingWidth_ = 0;

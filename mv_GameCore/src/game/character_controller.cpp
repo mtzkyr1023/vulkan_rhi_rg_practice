@@ -44,7 +44,10 @@ namespace mv::game
 			wanted.z = moveDirection.z / moveLength * targetSpeed;
 		}
 
-		const f32 blend = 1.0f - std::exp(-params.acceleration * deltaSeconds);
+		// Accelerate gently, stop firmly: the rate depends on whether the player
+		// is asking for movement or has let go.
+		const f32 rate = moveLength > 0.001f ? params.acceleration : params.deceleration;
+		const f32 blend = 1.0f - std::exp(-rate * deltaSeconds);
 
 		velocity_.x += (wanted.x - velocity_.x) * blend;
 		velocity_.z += (wanted.z - velocity_.z) * blend;

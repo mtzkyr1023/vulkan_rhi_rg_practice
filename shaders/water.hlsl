@@ -9,11 +9,12 @@
 // It is also the arrangement the cloud composite already uses, so the ray reconstruction,
 // the depth linearisation and the premultiplied blend are all the ones proven there.
 //
-// What this does not do is refract. Bending the view ray needs the scene colour as a
-// texture, and the scene colour is the target being blended into. Absorption over the path
-// through the water carries most of what refraction would have shown -- that the bottom
-// goes blue-green and then vanishes with depth -- and the surface distortion it leaves out
-// is the part that a still lake does not have anyway.
+// Refraction reads the scene colour through a grab copy taken in the pre-pass -- the
+// scene colour itself is the target being blended into, which is why the copy has to
+// exist at all. The view ray is bent at the surface by Snell, the bent ray's probe point
+// is projected back to screen, and what the grab holds there is the transmitted light:
+// the pixel shader composites it with the absorption itself and writes alpha 1, so the
+// blend no longer contributes the underwater part -- the shader does.
 //
 // Reflection comes from two sources layered by confidence: the screen, where the separate
 // SSR march found the reflected point on it, and the environment cube everywhere else. The
@@ -23,6 +24,7 @@
 #define MV_CUSTOM_PUSH_CONSTANTS
 #include "common.hlsli"
 #include "water_common.hlsli"
+#include "ripple_common.hlsli"
 
 #ifdef MV_TARGET_VULKAN
 [[vk::push_constant]] WaterConstants water;
@@ -41,6 +43,49 @@ SamplerState linearClamp : register(s2, space0);
 // What the SSR march found: the reflected scene colour where the reflected ray landed on
 // screen, and in alpha how much to trust it.
 Texture2D<float4> ssrReflection : register(t3, space0);
+
+// The interactive ripple field, both halves of the ping-pong: the pack in the
+// constants says which one the last sim step left current.
+StructuredBuffer<float> rippleA : register(t4, space0);
+StructuredBuffer<float> rippleB : register(t5, space0);
+
+// The scene colour as it stood before this pass, copied by the grab dispatch:
+// what a ray bent at the surface lands on.
+Texture2D<float4> refractionGrab : register(t6, space0);
+
+float mvRippleFetch(int2 cell, bool useB)
+{
+	const uint index = mvRippleIndex(cell);
+
+	return useB ? rippleB[index] : rippleA[index];
+}
+
+// Bilinear ripple height at a world position, over the torus.
+float mvRippleHeight(float2 worldXZ, bool useB)
+{
+	const float2 coord = worldXZ / kRippleCell - 0.5f.xx;
+	const int2 cell = (int2)floor(coord);
+	const float2 f = frac(coord);
+
+	const float h00 = mvRippleFetch(cell, useB);
+	const float h10 = mvRippleFetch(cell + int2(1, 0), useB);
+	const float h01 = mvRippleFetch(cell + int2(0, 1), useB);
+	const float h11 = mvRippleFetch(cell + int2(1, 1), useB);
+
+	return lerp(lerp(h00, h10, f.x), lerp(h01, h11, f.x), f.y);
+}
+
+// The ripple slope by central differences, one cell apart. Like the waves, the
+// ripples only ever bend the normal -- the surface stays a plane.
+float2 mvRippleSlope(float2 worldXZ, bool useB)
+{
+	const float hL = mvRippleHeight(worldXZ - float2(kRippleCell, 0.0f), useB);
+	const float hR = mvRippleHeight(worldXZ + float2(kRippleCell, 0.0f), useB);
+	const float hD = mvRippleHeight(worldXZ - float2(0.0f, kRippleCell), useB);
+	const float hU = mvRippleHeight(worldXZ + float2(0.0f, kRippleCell), useB);
+
+	return float2(hR - hL, hU - hD) / (2.0f * kRippleCell);
+}
 
 struct WaterVSOutput
 {
@@ -126,8 +171,28 @@ float4 PSMain(WaterVSOutput input) : SV_TARGET
 
 	const float3 surfacePosition = rayOrigin + rayDirection * distanceToWater;
 
-	const float3 normal = mvWaterNormal(
+	// Two values share one constant; see water_common.hlsli.
+	const bool rippleUseB = water.flipRefractPack >= 1.5f;
+	const float refractionStrength = saturate(water.flipRefractPack - (rippleUseB ? 2.0f : 0.0f));
+
+	float3 normal = mvWaterNormal(
 		surfacePosition.xz, distanceToWater, water.waveScale, water.waveHeight, water.time);
+
+	// The interactive ripples, folded into the same normal. The fade does two
+	// jobs: past it a ripple is subpixel anyway, and the torus repeats every
+	// kRippleExtent -- fading out inside one repeat is what keeps a splash from
+	// showing a ghost of itself further up the lake.
+	const float rippleFade = saturate((32.0f - distanceToWater) / 16.0f);
+
+	if (rippleFade > 0.0f)
+	{
+		const float2 rippleSlope = mvRippleSlope(surfacePosition.xz, rippleUseB);
+
+		// The gain is the artistic knob: physical centimetre bumps read as
+		// almost nothing at these viewing angles.
+		normal = normalize(normal + float3(-rippleSlope.x, 0.0f, -rippleSlope.y) * (2.5f * rippleFade));
+	}
+
 	const float3 viewDirection = -rayDirection;
 
 	const float NdotV = saturate(dot(normal, viewDirection));
@@ -184,23 +249,56 @@ float4 PSMain(WaterVSOutput input) : SV_TARGET
 
 	const float specular = pow(saturate(dot(normal, halfVector)), shininess) * saturate(toSun.y);
 
+	// --- refraction ----------------------------------------------------------
+	//
+	// Snell bends the view ray at the surface; a probe point a bounded way down
+	// the bent ray, projected back to screen, is where the transmitted light
+	// actually comes from. Projecting a world point (rather than offsetting the
+	// UV by the normal directly) makes the distortion scale itself: strong up
+	// close, gone at distance, and vanishing in the shallows with the path.
+	const float3 refractedDir = refract(rayDirection, normal, 1.0f / 1.33f);
+
+	const float3 probe = surfacePosition + refractedDir * min(pathLength, 8.0f);
+	const float3 projected = mvWaterProject(
+		probe, rayOrigin, forward, right, up, water.tanHalfFov, aspect);
+
+	float2 refractionUV = input.uv;
+
+	if (projected.z > 0.0f)
+	{
+		const float2 candidate = clamp(projected.xy, 0.001f.xx, 0.999f.xx);
+
+		// A pixel in front of the water must not be dragged under it: if what
+		// stands at the candidate is closer than the surface, keep the straight
+		// ray. The grab holds the pre-water frame, so there is always a valid
+		// pixel at the fallback.
+		const float candidateRaw = sceneDepth.SampleLevel(linearClamp, candidate, 0.0f);
+		const float candidateViewZ = water.depthLinearB / (candidateRaw + water.depthLinearA);
+
+		if (candidateViewZ > distanceToWater * cosToForward)
+			refractionUV = lerp(input.uv, candidate, refractionStrength);
+	}
+
+	const float3 behind = refractionGrab.SampleLevel(linearClamp, refractionUV, 0.0f).rgb;
+
 	// What the water itself sends back: the light that got in, scattered, and came out
 	// again. Scaled by what did not survive the trip, so shallow water is the bottom and
 	// deep water is this.
 	const float3 scattered = water.scatterColor * (1.0f.xxx - absorption) * water.iblIntensity;
 
-	// How much of the pixel the water accounts for. Two things make it opaque: depth, and
-	// the reflection at a grazing angle. The shore fade is what keeps the waterline from
-	// being a hard cut across the sand.
-	const float bodyOpacity = saturate(pathLength / max(water.shoreFade, 0.01f));
-	const float opacity = saturate(max(bodyOpacity * (1.0f - dot(absorption, 0.3333f.xxx)), fresnel));
+	// The transmitted light, composited here rather than by the blend: what the
+	// bent ray saw, times what survived the path, plus what the body scattered
+	// back. At the shoreline the path goes to zero, the absorption to one and
+	// the probe to the surface point itself, so the waterline stays continuous
+	// with the sand without a fade term to tune.
+	const float3 transmitted = behind * absorption + scattered;
 
-	// Premultiplied, so the blend is one multiply-add and the sun glint is not scaled down
-	// by an opacity it does not have: a highlight sits on the surface whether the water
-	// under it is a metre deep or a hundred.
-	float3 color = lerp(scattered, reflection, fresnel) * opacity;
+	// Alpha 1: the destination has nothing left to contribute -- its part of the
+	// pixel arrived through the grab. The sun glint still rides on top whether
+	// the water under it is a metre deep or a hundred.
+	float3 color = lerp(transmitted, reflection, fresnel);
 
 	color += (water.sunIntensity * specular * water.specularStrength * fresnel).xxx;
 
-	return float4(color, opacity);
+	return float4(color, 1.0f);
 }

@@ -1,4 +1,4 @@
-#include "fog/height_fog.h"
+﻿#include "fog/height_fog.h"
 
 #include <algorithm>
 #include <cmath>
@@ -31,7 +31,7 @@ namespace mv::fog
 			f32 shaftDistance = 0.0f;
 			f32 shaftAnisotropy = 0.0f;
 			u32 shaftSteps = 0;
-			f32 pad = 0.0f;
+			f32 waterLevel = 0.0f;
 		};
 	}
 
@@ -174,6 +174,7 @@ namespace mv::fog
 		constants.shaftDistance = params.shaftDistance;
 		constants.shaftAnisotropy = params.shaftAnisotropy;
 		constants.shaftSteps = params.shaftSteps;
+		constants.waterLevel = params.waterLevel;
 
 		rhi_->bindGraphicsPipeline(cmd, pipeline_);
 		rhi_->bindBindGroup(cmd, pipelineLayout_, 0, sceneGroup);

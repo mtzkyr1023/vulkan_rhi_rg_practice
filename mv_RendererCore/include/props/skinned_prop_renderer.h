@@ -30,6 +30,11 @@ namespace mv
 			{
 				const u32* vs = nullptr; u32 vsSize = 0;
 				const u32* ps = nullptr; u32 psSize = 0;
+
+				// The cascade depth variant. Optional: without it the creature
+				// casts nothing.
+				const u32* shadowVs = nullptr; u32 shadowVsSize = 0;
+				const u32* shadowPs = nullptr; u32 shadowPsSize = 0;
 			};
 
 			static constexpr u32 kMaxJoints = 256;
@@ -58,11 +63,26 @@ namespace mv
 				rhi::BindGroupHandle sceneGroup,
 				rhi::BindGroupHandle bindlessGroup);
 
+			bool shadowReady() const { return shadowPipeline_ != INVALID_HANDLE; }
+
+			// The same deformed mesh into one shadow cascade. Uses the palette
+			// setPalette already wrote for this frame.
+			void recordShadow(
+				rhi::CommandBufferHandle cmd,
+				const asset::SkinnedModel& model,
+				const math::Mat4& transform,
+				u32 frameIndex,
+				u32 cascadeIndex,
+				rhi::BindGroupHandle sceneGroup,
+				rhi::BindGroupHandle bindlessGroup);
+
 		private:
 			std::shared_ptr<rhi::IRHI> rhi_;
 
 			rhi::PipelineLayoutHandle pipelineLayout_ = INVALID_HANDLE;
 			rhi::PipelineHandle pipeline_ = INVALID_HANDLE;
+
+			rhi::PipelineHandle shadowPipeline_ = INVALID_HANDLE;
 
 			rhi::BindGroupLayoutHandle paletteLayout_ = INVALID_HANDLE;
 

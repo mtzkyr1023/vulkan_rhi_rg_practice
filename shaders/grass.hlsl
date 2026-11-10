@@ -49,8 +49,9 @@ struct GrassVSOutput
 	float3 worldPosition : TEXCOORD0;
 	float3 normal        : TEXCOORD1;
 
-	// Root-to-tip fraction in x, the blade's colour variation in y.
-	float2 blade         : TEXCOORD2;
+	// Root-to-tip fraction in x, the blade's colour variation in y, and how hard
+	// a tank has pressed this blade into the ground in z.
+	float3 blade         : TEXCOORD2;
 };
 
 GrassVSOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID)
@@ -105,7 +106,7 @@ GrassVSOutput VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceI
 	// Lit with the terrain's own normal rather than the blade's facets: a field reads as
 	// a surface, and per-face normals on two-triangle strips read as glitter.
 	output.normal = terrainNormal;
-	output.blade = float2(t, colorSeed);
+	output.blade = float3(t, colorSeed, i2.w);
 
 	return output;
 }
@@ -127,6 +128,9 @@ GrassPSOutput PSMain(GrassVSOutput input)
 	float3 albedo = lerp(grass.rootColor, grass.tipColor, t);
 	albedo *= 0.85f + 0.3f * input.blade.y;
 
+	// Crushed blades read as bruised and muddy, not freshly green.
+	albedo *= lerp(1.0f.xxx, float3(0.50f, 0.42f, 0.32f), input.blade.z);
+
 	const float3 N = normalize(input.normal);
 	const float3 toSun = normalize(-lightDirection);
 
@@ -141,7 +145,14 @@ GrassPSOutput PSMain(GrassVSOutput input)
 	direct *= shadowFactor(input.worldPosition, N, ndl);
 	direct *= cloudShadowFactor(input.worldPosition);
 
-	const float3 ambient = albedo * shIrradiance(N) / 3.14159265359f * iblIntensity;
+	// The probe grid where it is fresh, the sky SH beyond: the same crossfade the
+	// PBR ambient makes, so the grass sits in the same light as the ground under it.
+	float giWeight;
+	const float3 giIrradiance = mvGiIrradiance(input.worldPosition, N, giWeight);
+
+	const float3 irradiance = lerp(shIrradiance(N), giIrradiance, giWeight);
+
+	const float3 ambient = albedo * irradiance / 3.14159265359f * iblIntensity;
 
 	// The root occlusion applies to everything: down there neither sun nor sky arrives.
 	const float rootOcclusion = 0.55f + 0.45f * t;

@@ -141,16 +141,22 @@ float3 mvSkyRadianceAbove(SkyConstants sky, float3 direction)
 	// puts the bright halo right around the sun.
 	const float phaseR = 3.0f / (16.0f * MV_PI) * (1.0f + mu * mu);
 
-	// A tighter lobe than the textbook 0.76: at that width the haze pools across
-	// half the sky and washes the blue out of everything sunward. 0.85 confines it
-	// to the sun's neighbourhood, and the cap keeps the core from climbing orders
-	// of magnitude there -- the sun itself is the skybox's analytic disc, not this
-	// halo's job.
-	const float g = 0.85f;
-	const float phaseM = min(
+	// A much tighter lobe than the textbook 0.76: at that width the haze pools
+	// across half the sky and washes the blue out of everything sunward. 0.90
+	// confines it to the sun's close neighbourhood.
+	//
+	// The core is tamed by a Reinhard compression, NOT a min(): at this g the
+	// raw phase exceeds any reasonable cap for tens of degrees around the sun,
+	// so a hard cap turns the whole region into one flat overexposed plate.
+	// p / (1 + 2p) keeps the falloff monotonic -- bright core, smooth decay --
+	// and asymptotes at 0.5, which is all the halo the analytic sun disc needs
+	// under it.
+	const float g = 0.90f;
+	const float rawPhaseM =
 		3.0f / (8.0f * MV_PI) * ((1.0f - g * g) * (1.0f + mu * mu)) /
-			((2.0f + g * g) * pow(1.0f + g * g - 2.0f * g * mu, 1.5f)),
-		1.2f);
+			((2.0f + g * g) * pow(1.0f + g * g - 2.0f * g * mu, 1.5f));
+
+	const float phaseM = rawPhaseM / (1.0f + 2.0f * rawPhaseM);
 
 	for (uint i = 0; i < kViewSamples; i++)
 	{

@@ -33,7 +33,10 @@ namespace mv::grass
 			f32 waterLevel = 0.0f;
 			f32 density = 0.0f;
 			f32 bladeHeight = 0.0f;
-			f32 pad = 0.0f;
+
+			// 1 when a track-mark field is bound; the shader's sample is multiplied
+			// by it, so a placeholder binding can never flatten anything.
+			f32 trackEnabled = 0.0f;
 
 			u32 fieldResolution = 0;
 			u32 bladesPerSide = 0;
@@ -110,6 +113,12 @@ namespace mv::grass
 			desc.bindings.push_back({
 				.binding = 2, .count = 1,
 				.type = rhi::EDescriptorType::eStorageBufferReadWrite,
+				.stages = rhi::EShaderStage::eCompute });
+
+			// The track-mark imprint field, read-only: rutted cells grow flat grass.
+			desc.bindings.push_back({
+				.binding = 3, .count = 1,
+				.type = rhi::EDescriptorType::eStorageBuffer,
 				.stages = rhi::EShaderStage::eCompute });
 
 			cullLayout_ = rhi_->createBindGroupLayout(desc);
@@ -218,6 +227,18 @@ namespace mv::grass
 		rhi_.reset();
 	}
 
+	void GrassField::setTrackField(rhi::BufferHandle buffer, u32 count)
+	{
+		if (!ready_ || buffer == INVALID_HANDLE || count == 0)
+			return;
+
+		trackField_ = buffer;
+		trackFieldCount_ = count;
+
+		if (cullGroup_ != INVALID_HANDLE)
+			rhi_->updateBindGroupBuffer(cullGroup_, 3, buffer, 0, sizeof(f32), count);
+	}
+
 	void GrassField::setHeightField(rhi::BufferHandle buffer, u32 resolution, f32 worldSize, f32 heightScale)
 	{
 		if (!ready_ || buffer == INVALID_HANDLE || resolution == 0)
@@ -242,6 +263,17 @@ namespace mv::grass
 			desc.storageBuffers.push_back({
 				.binding = 2, .buffer = drawArgs_, .offset = 0,
 				.stride = sizeof(u32), .count = 4 });
+
+			// Without a real track field the heightmap stands in so every binding is
+			// filled; the trackEnabled constant keeps the shader from reading it as
+			// imprint values.
+			const bool haveTrack = trackField_ != INVALID_HANDLE;
+			desc.storageBuffers.push_back({
+				.binding = 3,
+				.buffer = haveTrack ? trackField_ : buffer,
+				.offset = 0,
+				.stride = sizeof(f32),
+				.count = haveTrack ? trackFieldCount_ : count });
 
 			cullGroup_ = rhi_->createBindGroup(desc);
 		}
@@ -312,6 +344,7 @@ namespace mv::grass
 		constants.waterLevel = waterLevel;
 		constants.density = params.density;
 		constants.bladeHeight = params.bladeHeight;
+		constants.trackEnabled = trackField_ != INVALID_HANDLE ? 1.0f : 0.0f;
 
 		constants.fieldResolution = fieldResolution_;
 		constants.bladesPerSide = (std::min)((std::max)(params.bladesPerSide, 2u), kMaxBladesPerSide);

@@ -118,6 +118,23 @@ namespace mv
 				f32 mass,
 				const math::Vec3& linearVelocity);
 
+			// One box of a compound body: where it sits relative to the body's
+			// origin, and its half extents.
+			struct BoxPart
+			{
+				math::Vec3 offset{};
+				math::Vec3 halfExtents{ 0.5f, 0.5f, 0.5f };
+			};
+
+			// A rigid body made of several boxes -- a tank as hull plus turret
+			// plus gun, instead of one crate the size of all three.
+			BodyHandle addBoxCompound(
+				const math::Vec3& position,
+				const BoxPart* parts,
+				u32 partCount,
+				f32 mass,
+				const math::Vec3& linearVelocity);
+
 			BodyHandle addBox(
 				const math::Vec3& position,
 				const math::Vec3& halfExtents,
@@ -141,11 +158,68 @@ namespace mv
 			// The body's transform in this codebase's convention -- row-major, row-vector,
 			// basis in the first three rows, translation in the fourth. False for a stale
 			// handle.
-			bool bodyMatrix(BodyHandle handle, math::Mat4& out) const;
+			//
+			// alpha blends from the pose before the most recent step (0) to the current
+			// one (1). A renderer drawing between fixed steps passes the clock's alpha
+			// and gets motion that glides instead of advancing in 60 Hz notches; logic
+			// that wants the simulation's actual state uses the default.
+			bool bodyMatrix(BodyHandle handle, math::Mat4& out, f32 alpha = 1.0f) const;
 
 			// True once the body has come to rest -- Bullet's own sleep state, which is
 			// what "the helmet stopped rolling" means.
 			bool bodyAsleep(BodyHandle handle) const;
+
+			// Arcade drive control: overwrites a dynamic body's horizontal velocity
+			// and yaw rate, leaving the vertical to gravity. For anything a player
+			// steers directly that is not a vehicle.
+			void driveBody(BodyHandle handle, const math::Vec3& planarVelocity, f32 yawRate);
+
+			// --- raycast vehicle -----------------------------------------------------
+			//
+			// Bullet's btRaycastVehicle: each wheel is a suspension ray, the chassis
+			// rides on the rays, and the solver integrates suspension, drive force and
+			// braking with everything else. The chassis is an existing dynamic body;
+			// the wheels here are physics wheels, independent of whatever the renderer
+			// draws.
+
+			struct VehicleWheel
+			{
+				// Chassis-local suspension attachment; the ray casts straight down
+				// from here by suspensionRest + radius.
+				math::Vec3 position{};
+				f32 radius = 0.4f;
+				f32 suspensionRest = 0.35f;
+			};
+
+			// Turns the body into a vehicle. The body stops sleeping from here on --
+			// a vehicle's suspension has to keep holding it up.
+			bool makeVehicle(BodyHandle handle, const VehicleWheel* wheels, u32 wheelCount);
+
+			// Track-style controls, held until the next call: total drive force per
+			// side in newtons, positive towards the chassis's own forward (local -X,
+			// the gun end), and a brake applied to every wheel. Equal and opposite
+			// side forces spin the hull in place -- skid steering, resolved by the
+			// solver against real wheel friction.
+			void driveVehicle(BodyHandle handle, f32 leftForce, f32 rightForce, f32 brake);
+
+			// Signed ground speed along the chassis forward, in m/s. Zero for a body
+			// that is not a vehicle.
+			f32 vehicleSpeed(BodyHandle handle) const;
+
+			// How many of the vehicle's wheels currently touch the ground -- the
+			// first thing to check when a vehicle will not move.
+			u32 vehicleWheelContacts(BodyHandle handle) const;
+
+			// Re-poses one child of a compound body: the child's original local
+			// offset swung by yaw about a chassis-local pivot, using the renderer's
+			// row-vector yaw convention so the turret's collision follows exactly
+			// the matrix its mesh is drawn with. No-op for non-compound bodies.
+			void setCompoundChildYaw(
+				BodyHandle handle,
+				u32 childIndex,
+				const math::Vec3& originalOffset,
+				const math::Vec3& pivot,
+				f32 yaw);
 
 			u32 bodyCount() const;
 
@@ -184,17 +258,26 @@ namespace mv
 			math::Vec3 characterFeet() const;
 			bool characterGrounded() const;
 
+			// Whether the capsule pushes rigid bodies. A kinematic ghost is an
+			// immovable wall to the solver, so a rider parked on a vehicle's deck
+			// would squeeze the hull into the ground and pin it with contact
+			// friction -- switch the capsule ethereal while mounted, solid again
+			// on dismount.
+			void setCharacterSolid(bool solid);
+
 			// Closest hit along the ray against everything at once -- terrain, props, the
 			// water plane if includeWater -- through Bullet's own broadphase, which is why
 			// this replaced the heightfield bisection: one call, every surface. The
 			// character's own capsule is always skipped, so an eye-level ray does not
-			// start by hitting its owner.
+			// start by hitting its owner; exclude names one more body to ignore, for
+			// rays that leave from inside a vehicle.
 			bool raycast(
 				const math::Vec3& from,
 				const math::Vec3& direction,
 				f32 maxDistance,
 				RayHit& out,
-				bool includeWater = true) const;
+				bool includeWater = true,
+				BodyHandle exclude = kInvalidBody) const;
 
 			// Appends Bullet's wireframes for the shapes worth seeing -- props and the
 			// character capsule -- up to maxLines. The terrain and the water plane are

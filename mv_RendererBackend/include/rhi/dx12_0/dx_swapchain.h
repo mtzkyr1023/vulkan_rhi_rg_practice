@@ -33,7 +33,18 @@ namespace mv
 
 				// DXGI decides which buffer is next after each Present (and FLIP_DISCARD does not
 				// guarantee a plain round robin), so the index must be queried, never counted.
-				void acquireNextImage() { imageIndex_ = swapchain_->GetCurrentBackBufferIndex(); }
+				//
+				// The wait first: the chain is created latency-waitable with a maximum of one
+				// queued present, and this handle only signals when the queue has room. Without
+				// it DXGI happily buffers three presents, and that queue -- on top of the frames
+				// in flight -- is exactly the "heavy mouse" input lag.
+				void acquireNextImage()
+				{
+					if (frameLatencyWaitable_)
+						WaitForSingleObjectEx(frameLatencyWaitable_, 1000, TRUE);
+
+					imageIndex_ = swapchain_->GetCurrentBackBufferIndex();
+				}
 
 				IDXGISwapChain4* swapchain() const { return swapchain_.Get(); }
 
@@ -46,6 +57,8 @@ namespace mv
 
 			private:
 				wrl::ComPtr<IDXGISwapChain4> swapchain_;
+
+				HANDLE frameLatencyWaitable_ = nullptr;
 
 
 				u32 imageCount_ = 0;

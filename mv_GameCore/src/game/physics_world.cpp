@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <unordered_map>
 #include <vector>
 
 #include <btBulletDynamicsCommon.h>
@@ -124,11 +125,83 @@ namespace mv::game
 			std::unique_ptr<btCollisionShape> shape;
 			std::unique_ptr<btDefaultMotionState> motion;
 			std::unique_ptr<btRigidBody> body;
+
+			// The pose before the most recent step, for the renderer's between-step
+			// interpolation. Snapshotted at the top of step().
+			btTransform previous;
 		};
 
 		std::vector<Slot> slots;
 		std::vector<u32> freeList;
 		u32 alive = 0;
+
+		// A vehicle raycaster that skips the chassis itself -- Bullet's default one
+		// does not, and a suspension ray that starts near the hull's own collision
+		// finds it at zero distance: the springs then fight their own body and the
+		// tank jitters in place instead of driving. The water plane (a ray-only
+		// body) and the character ghost are skipped for the same reason: neither
+		// is ground.
+		struct FilteredVehicleRaycaster : btVehicleRaycaster
+		{
+			btDynamicsWorld* world = nullptr;
+			const btCollisionObject* skipChassis = nullptr;
+			const btCollisionObject* skipWater = nullptr;
+			const btCollisionObject* skipGhost = nullptr;
+
+			void* castRay(const btVector3& from, const btVector3& to, btVehicleRaycasterResult& result) override
+			{
+				struct Callback : btCollisionWorld::ClosestRayResultCallback
+				{
+					const FilteredVehicleRaycaster* owner = nullptr;
+
+					Callback(const btVector3& f, const btVector3& t)
+						: btCollisionWorld::ClosestRayResultCallback(f, t) {}
+
+					btScalar addSingleResult(
+						btCollisionWorld::LocalRayResult& ray, bool normalInWorldSpace) override
+					{
+						if (ray.m_collisionObject == owner->skipChassis ||
+							ray.m_collisionObject == owner->skipWater ||
+							ray.m_collisionObject == owner->skipGhost)
+							return 1.0f;
+
+						return btCollisionWorld::ClosestRayResultCallback::addSingleResult(
+							ray, normalInWorldSpace);
+					}
+				};
+
+				Callback callback(from, to);
+				callback.owner = this;
+
+				world->rayTest(from, to, callback);
+
+				if (!callback.hasHit())
+					return nullptr;
+
+				const btRigidBody* body = btRigidBody::upcast(callback.m_collisionObject);
+
+				if (body == nullptr || !body->hasContactResponse())
+					return nullptr;
+
+				result.m_hitPointInWorld = callback.m_hitPointWorld;
+				result.m_hitNormalInWorld = callback.m_hitNormalWorld;
+				result.m_hitNormalInWorld.normalize();
+				result.m_distFraction = callback.m_closestHitFraction;
+
+				return (void*)body;
+			}
+		};
+
+		// Raycast vehicles by chassis handle. The raycaster and the vehicle live
+		// and die together; the vehicle is also registered as a world action, so
+		// removal has to unhook it before the world lets go.
+		struct Vehicle
+		{
+			std::unique_ptr<FilteredVehicleRaycaster> raycaster;
+			std::unique_ptr<btRaycastVehicle> vehicle;
+		};
+
+		std::unordered_map<u32, Vehicle> vehicles;
 
 		// Contacts harvested after each step, waiting for takeContactEvents.
 		std::vector<ContactEvent> contacts;
@@ -180,6 +253,7 @@ namespace mv::game
 			transform.setOrigin(btVector3(position.x, position.y, position.z));
 
 			slot.motion = std::make_unique<btDefaultMotionState>(transform);
+			slot.previous = transform;
 
 			btRigidBody::btRigidBodyConstructionInfo info(mass, slot.motion.get(), slot.shape.get(), inertia);
 
@@ -277,6 +351,14 @@ namespace mv::game
 	{
 		if (!isReady())
 			return;
+
+		// Where every body was before this step, so bodyMatrix can interpolate
+		// between the last two simulated poses at render time.
+		for (Impl::Slot& slot : impl_->slots)
+		{
+			if (slot.body)
+				slot.previous = slot.body->getWorldTransform();
+		}
 
 		// maxSubSteps zero: exactly this step, no interpolation, no catching up. The
 		// caller's fixed clock already did both jobs.
@@ -498,6 +580,42 @@ namespace mv::game
 			position, mass, linearVelocity);
 	}
 
+	BodyHandle PhysicsWorld::addBoxCompound(
+		const math::Vec3& position,
+		const BoxPart* parts,
+		u32 partCount,
+		f32 mass,
+		const math::Vec3& linearVelocity)
+	{
+		if (!isReady() || parts == nullptr || partCount == 0)
+			return kInvalidBody;
+
+		// btCompoundShape does not own its children, and the slot owns exactly
+		// one shape pointer -- so a compound that carries its children's storage
+		// keeps every lifetime in the one place the slot already manages.
+		struct OwningCompound : btCompoundShape
+		{
+			std::vector<std::unique_ptr<btBoxShape>> children;
+		};
+
+		auto compound = std::make_unique<OwningCompound>();
+
+		for (u32 i = 0; i < partCount; i++)
+		{
+			auto box = std::make_unique<btBoxShape>(btVector3(
+				parts[i].halfExtents.x, parts[i].halfExtents.y, parts[i].halfExtents.z));
+
+			btTransform local;
+			local.setIdentity();
+			local.setOrigin(btVector3(parts[i].offset.x, parts[i].offset.y, parts[i].offset.z));
+
+			compound->addChildShape(local, box.get());
+			compound->children.push_back(std::move(box));
+		}
+
+		return impl_->add(std::move(compound), position, mass, linearVelocity);
+	}
+
 	BodyHandle PhysicsWorld::addConvexHull(
 		const math::Vec3& position,
 		const f32* points,
@@ -532,6 +650,15 @@ namespace mv::game
 		if (body == nullptr)
 			return;
 
+		// A vehicle riding this chassis goes first: it is registered as a world
+		// action and would otherwise keep acting on a freed body.
+		auto vehicleIt = impl_->vehicles.find(handle);
+		if (vehicleIt != impl_->vehicles.end())
+		{
+			impl_->world->removeVehicle(vehicleIt->second.vehicle.get());
+			impl_->vehicles.erase(vehicleIt);
+		}
+
 		impl_->world->removeRigidBody(body);
 
 		Impl::Slot& slot = impl_->slots[handle];
@@ -543,7 +670,7 @@ namespace mv::game
 		impl_->alive--;
 	}
 
-	bool PhysicsWorld::bodyMatrix(BodyHandle handle, math::Mat4& out) const
+	bool PhysicsWorld::bodyMatrix(BodyHandle handle, math::Mat4& out, f32 alpha) const
 	{
 		const btRigidBody* body = impl_ ? impl_->body(handle) : nullptr;
 
@@ -553,12 +680,218 @@ namespace mv::game
 		btTransform transform;
 		body->getMotionState()->getWorldTransform(transform);
 
+		// Between fixed steps the renderer asks for a fraction of the way from the
+		// previous pose to this one: lerp the origin, slerp the rotation.
+		if (alpha < 1.0f)
+		{
+			const btTransform& previous = impl_->slots[handle].previous;
+
+			// Same hemisphere before the slerp: getRotation rebuilds the quaternion
+			// from the basis each call, and a sign flip would take the long way round.
+			const btQuaternion from = previous.getRotation();
+			btQuaternion to = transform.getRotation();
+
+			if (from.dot(to) < 0.0f)
+				to = -to;
+
+			transform.setOrigin(previous.getOrigin().lerp(transform.getOrigin(), alpha));
+			transform.setRotation(from.slerp(to, alpha));
+		}
+
 		// Bullet's OpenGL layout is column-major with the basis in the first three
 		// columns -- which in memory is exactly this codebase's row-major row-vector
 		// matrix: basis vectors in rows 0..2, translation in row 3.
 		transform.getOpenGLMatrix(out.m);
 
 		return true;
+	}
+
+	void PhysicsWorld::driveBody(BodyHandle handle, const math::Vec3& planarVelocity, f32 yawRate)
+	{
+		btRigidBody* body = impl_ ? impl_->body(handle) : nullptr;
+
+		if (body == nullptr)
+			return;
+
+		// Arcade steering: the horizontal velocity and the yaw rate are simply
+		// overwritten. The vertical component stays Bullet's, so gravity and the
+		// ground contact still decide whether the hull climbs or drops.
+		const btVector3 current = body->getLinearVelocity();
+
+		body->setLinearVelocity(btVector3(planarVelocity.x, current.y(), planarVelocity.z));
+		body->setAngularVelocity(btVector3(0.0f, yawRate, 0.0f));
+		body->activate(true);
+	}
+
+	bool PhysicsWorld::makeVehicle(BodyHandle handle, const VehicleWheel* wheels, u32 wheelCount)
+	{
+		btRigidBody* body = impl_ ? impl_->body(handle) : nullptr;
+
+		if (body == nullptr || wheels == nullptr || wheelCount == 0)
+			return false;
+
+		if (impl_->vehicles.count(handle) != 0)
+			return true;
+
+		Impl::Vehicle& entry = impl_->vehicles[handle];
+		entry.raycaster = std::make_unique<Impl::FilteredVehicleRaycaster>();
+		entry.raycaster->world = impl_->world.get();
+		entry.raycaster->skipChassis = body;
+		entry.raycaster->skipWater = impl_->waterBody.get();
+		entry.raycaster->skipGhost = impl_->characterGhost.get();
+
+		// Suspension stiffness in Bullet is normalised by chassis mass, so these
+		// numbers behave the same whatever the tank weighs. Damping around a third
+		// of critical keeps a visible settle without wallowing.
+		btRaycastVehicle::btVehicleTuning tuning;
+		tuning.m_suspensionStiffness = 30.0f;
+		tuning.m_suspensionCompression = 2.6f;
+		tuning.m_suspensionDamping = 4.0f;
+		tuning.m_frictionSlip = 2.5f;
+		tuning.m_maxSuspensionTravelCm = 40.0f;
+
+		entry.vehicle = std::make_unique<btRaycastVehicle>(tuning, body, entry.raycaster.get());
+
+		// Chassis axes: right = local Z, up = Y, forward = X. The tank's nose is
+		// down local -X, which driveVehicle accounts for with a sign flip.
+		entry.vehicle->setCoordinateSystem(2, 1, 0);
+
+		for (u32 i = 0; i < wheelCount; i++)
+		{
+			btWheelInfo& info = entry.vehicle->addWheel(
+				btVector3(wheels[i].position.x, wheels[i].position.y, wheels[i].position.z),
+				btVector3(0.0f, -1.0f, 0.0f),
+				btVector3(0.0f, 0.0f, -1.0f),
+				wheels[i].suspensionRest,
+				wheels[i].radius,
+				tuning,
+				false);
+
+			// Drive force applied near the ground would flip a tall hull; damp it.
+			info.m_rollInfluence = 0.1f;
+		}
+
+		// The suspension only holds the hull up while the body simulates.
+		body->setActivationState(DISABLE_DEACTIVATION);
+
+		impl_->world->addVehicle(entry.vehicle.get());
+
+		return true;
+	}
+
+	void PhysicsWorld::driveVehicle(BodyHandle handle, f32 leftForce, f32 rightForce, f32 brake)
+	{
+		if (!impl_)
+			return;
+
+		auto it = impl_->vehicles.find(handle);
+
+		if (it == impl_->vehicles.end())
+			return;
+
+		btRaycastVehicle* vehicle = it->second.vehicle.get();
+
+		// Split each side's total force over its own wheels. Left is chassis-local
+		// +Z (up cross forward for a nose pointing down -X). No sign flip on the
+		// force: the propulsion direction is normal x axle, which with the axle
+		// down -Z already points at the gun end -- positive force drives forward.
+		int leftWheels = 0;
+		int rightWheels = 0;
+
+		for (int i = 0; i < vehicle->getNumWheels(); i++)
+		{
+			if (vehicle->getWheelInfo(i).m_chassisConnectionPointCS.z() > 0.0f)
+				leftWheels++;
+			else
+				rightWheels++;
+		}
+
+		for (int i = 0; i < vehicle->getNumWheels(); i++)
+		{
+			const bool left = vehicle->getWheelInfo(i).m_chassisConnectionPointCS.z() > 0.0f;
+
+			const f32 share = left
+				? leftForce / (f32)(std::max)(leftWheels, 1)
+				: rightForce / (f32)(std::max)(rightWheels, 1);
+
+			vehicle->applyEngineForce(share, i);
+			vehicle->setBrake(brake, i);
+		}
+	}
+
+	f32 PhysicsWorld::vehicleSpeed(BodyHandle handle) const
+	{
+		if (!impl_)
+			return 0.0f;
+
+		auto it = impl_->vehicles.find(handle);
+
+		if (it == impl_->vehicles.end())
+			return 0.0f;
+
+		// Internal forward is +X = the tank's rear, hence the sign.
+		return -it->second.vehicle->getCurrentSpeedKmHour() / 3.6f;
+	}
+
+	u32 PhysicsWorld::vehicleWheelContacts(BodyHandle handle) const
+	{
+		if (!impl_)
+			return 0;
+
+		auto it = impl_->vehicles.find(handle);
+
+		if (it == impl_->vehicles.end())
+			return 0;
+
+		u32 contacts = 0;
+
+		for (int i = 0; i < it->second.vehicle->getNumWheels(); i++)
+		{
+			if (it->second.vehicle->getWheelInfo(i).m_raycastInfo.m_isInContact)
+				contacts++;
+		}
+
+		return contacts;
+	}
+
+	void PhysicsWorld::setCompoundChildYaw(
+		BodyHandle handle,
+		u32 childIndex,
+		const math::Vec3& originalOffset,
+		const math::Vec3& pivot,
+		f32 yaw)
+	{
+		btRigidBody* body = impl_ ? impl_->body(handle) : nullptr;
+
+		if (body == nullptr || !body->getCollisionShape()->isCompound())
+			return;
+
+		btCompoundShape* compound = static_cast<btCompoundShape*>(body->getCollisionShape());
+
+		if (childIndex >= (u32)compound->getNumChildShapes())
+			return;
+
+		const f32 c = std::cos(yaw);
+		const f32 s = std::sin(yaw);
+
+		// The renderer's row-vector yaw (x' = xc - zs, z' = xs + zc), applied to
+		// the offset about the pivot; the same rotation as the child's basis, so
+		// a swung gun bar sweeps rather than orbits.
+		const f32 rx = originalOffset.x - pivot.x;
+		const f32 rz = originalOffset.z - pivot.z;
+
+		const btVector3 origin(
+			pivot.x + rx * c - rz * s,
+			originalOffset.y,
+			pivot.z + rx * s + rz * c);
+
+		// Column-vector equivalent of that same yaw.
+		const btMatrix3x3 basis(
+			c, 0.0f, -s,
+			0.0f, 1.0f, 0.0f,
+			s, 0.0f, c);
+
+		compound->updateChildTransform(childIndex, btTransform(basis, origin), true);
 	}
 
 	bool PhysicsWorld::bodyAsleep(BodyHandle handle) const
@@ -623,6 +956,21 @@ namespace mv::game
 		impl_->world->addAction(impl_->character.get());
 
 		return true;
+	}
+
+	void PhysicsWorld::setCharacterSolid(bool solid)
+	{
+		if (!impl_ || !impl_->characterGhost)
+			return;
+
+		int flags = impl_->characterGhost->getCollisionFlags();
+
+		if (solid)
+			flags &= ~btCollisionObject::CF_NO_CONTACT_RESPONSE;
+		else
+			flags |= btCollisionObject::CF_NO_CONTACT_RESPONSE;
+
+		impl_->characterGhost->setCollisionFlags(flags);
 	}
 
 	bool PhysicsWorld::hasCharacter() const
@@ -696,7 +1044,8 @@ namespace mv::game
 		const math::Vec3& direction,
 		f32 maxDistance,
 		RayHit& out,
-		bool includeWater) const
+		bool includeWater,
+		BodyHandle exclude) const
 	{
 		if (!isReady() || maxDistance <= 0.0f)
 			return false;
@@ -707,7 +1056,26 @@ namespace mv::game
 			from.y + direction.y * maxDistance,
 			from.z + direction.z * maxDistance);
 
-		btCollisionWorld::ClosestRayResultCallback callback(origin, target);
+		// The plain closest-hit callback, plus one named body it pretends not
+		// to see -- a wheel probe leaves from inside its own hull.
+		struct ExcludingCallback : btCollisionWorld::ClosestRayResultCallback
+		{
+			const btCollisionObject* excluded = nullptr;
+
+			using ClosestRayResultCallback::ClosestRayResultCallback;
+
+			btScalar addSingleResult(
+				btCollisionWorld::LocalRayResult& ray, bool normalInWorldSpace) override
+			{
+				if (ray.m_collisionObject == excluded)
+					return 1.0f;
+
+				return ClosestRayResultCallback::addSingleResult(ray, normalInWorldSpace);
+			}
+		};
+
+		ExcludingCallback callback(origin, target);
+		callback.excluded = impl_->body(exclude);
 
 		// The ray's group answers every proxy's mask (the water plane only accepts its
 		// own bit); the ray's own mask picks what it can land on. The character is

@@ -79,11 +79,31 @@ float3 prefilteredRadiance(float3 direction, float roughness)
 
 // The ambient response of a surface: a diffuse term from the coefficients and a specular
 // term from the prefiltered chain.
-float3 evaluateIBL(float3 N, float3 V, float3 F0, float3 diffuseColor, float roughness, float occlusion)
+//
+// screenAO and bentNormal are the GTAO pass's contribution, defaulted away for the
+// forward paths that have no screen-space data of their own: visibility scales the
+// whole term, and the bent normal replaces N for the irradiance lookup -- a creviced
+// surface receives the sky through the crevice's opening, not through the rock. A
+// zero bentNormal means "use N".
+float3 evaluateIBL(
+	float3 N, float3 V, float3 F0, float3 diffuseColor, float roughness, float occlusion,
+	float3 worldPosition,
+	float screenAO = 1.0f, float3 bentNormal = float3(0.0f, 0.0f, 0.0f),
+	float3 ssgi = float3(0.0f, 0.0f, 0.0f))
 {
 	float NdotV = saturate(dot(N, V));
 
-	float3 diffuse = diffuseColor * shIrradiance(N) / 3.14159265359f;
+	float3 irradianceN = dot(bentNormal, bentNormal) > 0.25f ? bentNormal : N;
+
+	// Near the camera the probe grid answers instead of the global sky SH: the
+	// same nine-coefficient shape, but measured from where the surface actually
+	// stands -- a gully receives a slot of sky and a faceful of sunlit grass.
+	float giWeight;
+	const float3 giIrradiance = mvGiIrradiance(worldPosition, irradianceN, giWeight);
+
+	const float3 irradiance = lerp(shIrradiance(irradianceN), giIrradiance, giWeight);
+
+	float3 diffuse = diffuseColor * irradiance / 3.14159265359f;
 
 	float3 R = reflect(-V, N);
 	float3 prefiltered = prefilteredRadiance(R, roughness);
@@ -92,8 +112,17 @@ float3 evaluateIBL(float3 N, float3 V, float3 F0, float3 diffuseColor, float rou
 	float3 specular = prefiltered * (F0 * brdf.x + brdf.y);
 
 	// One occlusion term for both, which is wrong for specular but is what a single
-	// baked-in ambient occlusion map can honestly support.
-	return (diffuse + specular) * occlusion * iblIntensity;
+	// baked-in ambient occlusion map can honestly support. The screen AO joins it the
+	// same way, with the same caveat.
+	float3 ambient = (diffuse + specular) * occlusion * screenAO * iblIntensity;
+
+	// The screen-space bounce, deliberately outside both scalings: the AO is what
+	// removed the sky the blockers hide, and this is the blockers' own light --
+	// occluding it with the same AO would cancel the pair. Nor does iblIntensity
+	// apply: the history it sampled was lit, and scaled, already.
+	ambient += diffuseColor * ssgi / 3.14159265359f * occlusion;
+
+	return ambient;
 }
 
 #endif

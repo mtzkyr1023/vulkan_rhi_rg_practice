@@ -110,6 +110,16 @@ namespace mv
 		// would be visibly flatter than one built from three.
 		void generate(const NoiseDesc& desc, u32 width, u32 height, f32* out);
 
+		// The terrain composite: the desc's own fractal as rolling lowlands, a ridged
+		// variant of it as mountains, and a low-frequency mask deciding which of the
+		// two owns each region -- all sharing one domain warp. The GPU twin is
+		// mvTerrainCompositeSample in noise.hlsli, kept line-for-line.
+		f32 sampleTerrain(const NoiseDesc& desc, f32 x, f32 y);
+
+		// Fills width * height samples of the terrain composite, rescaled to [0, 1],
+		// exactly as generate does for the plain field.
+		void generateTerrain(const NoiseDesc& desc, u32 width, u32 height, f32* out);
+
 		// The same, without the rescale, so several fields can be combined on a common
 		// scale before any of them is normalised.
 		void generateRaw(const NoiseDesc& desc, u32 width, u32 height, f32* out);

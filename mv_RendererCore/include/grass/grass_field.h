@@ -86,6 +86,11 @@ namespace mv
 			// the engine's rebuild wait, so re-pointing the descriptor is safe.
 			void setHeightField(rhi::BufferHandle buffer, u32 resolution, f32 worldSize, f32 heightScale);
 
+			// The track-mark imprint field (see fx::TrackMarks): blades under a rut are
+			// flattened by the cull. Must be set before the first setHeightField, because
+			// that is where the cull's bind group is created with every binding filled.
+			void setTrackField(rhi::BufferHandle buffer, u32 count);
+
 			// Advances the wind. Separate from record so a paused frame does not sway.
 			void advance(f32 deltaSeconds, const GrassParams& params)
 			{
@@ -140,6 +145,8 @@ namespace mv
 			rhi::BufferHandle drawArgs_ = INVALID_HANDLE;
 
 			rhi::BufferHandle heightField_ = INVALID_HANDLE;
+			rhi::BufferHandle trackField_ = INVALID_HANDLE;
+			u32 trackFieldCount_ = 0;
 			u32 fieldResolution_ = 0;
 			f32 worldSize_ = 0.0f;
 			f32 heightScale_ = 0.0f;

@@ -34,7 +34,10 @@ namespace mv
 			// The in-scattered sun. Zero collapses the march back into the closed form;
 			// anything above it buys sunbeams through the gaps in the terrain and the
 			// clouds, and dark bands through their shadows.
-			f32 shaftIntensity = 0.6f;
+			// Off by default: at zero the pixel shader skips the shaft march
+			// entirely, so this is the cost switch as well as the look. The
+			// slider in the Sky tab turns it back on.
+			f32 shaftIntensity = 0.0f;
 
 			// Henyey-Greenstein asymmetry: how strongly the beams favour looking towards
 			// the sun. Forward, because that is where anyone has ever seen a god ray.
@@ -45,7 +48,11 @@ namespace mv
 			f32 shaftDistance = 2000.0f;
 			u32 shaftSteps = 24;
 
-			bool enabled = true;
+			// The open sea's surface height, for fogging floorless below-horizon
+		// pixels; the engine keeps it in step with the water.
+		f32 waterLevel = 70.0f;
+
+		bool enabled = true;
 		};
 
 		// Exponential height fog and the light shafts inside it, as one fullscreen pass.

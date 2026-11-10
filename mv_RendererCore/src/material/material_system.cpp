@@ -22,6 +22,7 @@ namespace mv::material
 		constexpr u32 kShadowSamplerBinding = 4;
 		constexpr u32 kEnvironmentMapBinding = 5;
 		constexpr u32 kCloudShadowBinding = 6;
+		constexpr u32 kGiProbesBinding = 7;
 
 		// set 1: everything global. The material buffer sits at t0 and the texture array
 		// starts at t1, because an unbounded range swallows every register above its base.
@@ -91,6 +92,13 @@ namespace mv::material
 		sceneLayoutDesc.bindings.push_back({
 			.binding = kCloudShadowBinding, .count = 1,
 			.type = rhi::EDescriptorType::eSampledImage,
+			.stages = rhi::EShaderStage::eFragment });
+
+		// The irradiance probe grid, filled in by the engine once the GI module
+		// exists -- the same deferred-fill arrangement as the shadow atlas above.
+		sceneLayoutDesc.bindings.push_back({
+			.binding = kGiProbesBinding, .count = 1,
+			.type = rhi::EDescriptorType::eStorageBuffer,
 			.stages = rhi::EShaderStage::eFragment });
 
 		sceneLayout_ = rhi_->createBindGroupLayout(sceneLayoutDesc);
@@ -317,6 +325,14 @@ namespace mv::material
 		gpu.occlusionTexture = resolve(desc.occlusionTexture, whiteTexture_);
 		gpu.emissiveTexture = resolve(desc.emissiveTexture, whiteTexture_);
 		gpu.samplerIndex = samplerIndexFor(desc.sampler);
+
+		// Registered only when actually supplied: the tiling of zero is the "no
+		// detail" sentinel the shader branches on, not the texture index.
+		if (desc.detailTexture != INVALID_HANDLE && desc.detailTiling > 0.0f)
+		{
+			gpu.detailTexture = registerTexture(desc.detailTexture);
+			gpu.detailTiling = desc.detailTiling;
+		}
 
 		const MaterialHandle handle = (MaterialHandle)materials_.size();
 

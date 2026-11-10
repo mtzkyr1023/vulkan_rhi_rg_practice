@@ -29,7 +29,13 @@ struct TerrainConstants
 	float rockSlope;
 
 	float waterHeight;
-	uint3 _terrainPad;
+
+	// The island mask: fade start (Chebyshev fraction of the half-extent),
+	// the normalised height the very edge sinks to, and how far low-frequency
+	// noise wobbles the fade start. Start >= 1 disables the mask.
+	float edgeFalloffStart;
+	float edgeDepth;
+	float edgeCoastNoise;
 };
 
 // Bilinear lookup into the height buffer, clamped at the edges. The CPU twin is

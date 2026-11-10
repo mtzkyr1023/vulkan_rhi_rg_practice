@@ -158,6 +158,35 @@ namespace mv::backend::dx12_0
 			frameResources_[i].initialize(&device_, &commandPool_[(u32)rhi::EQueueType::eGraphics]);
 		}
 
+		// GPU timestamps: one ring of query slots per frame in flight, resolved
+		// into a plain readback buffer at the end of each frame.
+		{
+			D3D12_QUERY_HEAP_DESC heapDesc{};
+			heapDesc.Type = D3D12_QUERY_HEAP_TYPE_TIMESTAMP;
+			heapDesc.Count = rhi::IRHI::kMaxTimestamps * framesInFlight_;
+
+			device_.device()->CreateQueryHeap(&heapDesc, IID_PPV_ARGS(&timestampHeap_));
+
+			D3D12_HEAP_PROPERTIES readbackHeap{};
+			readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
+
+			D3D12_RESOURCE_DESC bufferDesc{};
+			bufferDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+			bufferDesc.Width = (u64)rhi::IRHI::kMaxTimestamps * framesInFlight_ * sizeof(u64);
+			bufferDesc.Height = 1;
+			bufferDesc.DepthOrArraySize = 1;
+			bufferDesc.MipLevels = 1;
+			bufferDesc.SampleDesc.Count = 1;
+			bufferDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+
+			device_.device()->CreateCommittedResource(
+				&readbackHeap, D3D12_HEAP_FLAG_NONE, &bufferDesc,
+				D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&timestampReadback_));
+
+			timestampCounts_.assign((size_t)framesInFlight_, 0);
+			device_.graphicsQueue()->GetTimestampFrequency(&timestampFrequency_);
+		}
+
 		createBackbuffer();
 	}
 
@@ -234,6 +263,11 @@ namespace mv::backend::dx12_0
 		// also the moment those resources can actually be destroyed.
 		drainPendingFrees(currentFrame_);
 
+		// This frame slot's timestamp ring starts over; its previous values were
+		// readable while the slot sat oldest-in-flight, which has just ended.
+		if (!timestampCounts_.empty())
+			timestampCounts_[currentFrame_] = 0;
+
 		// Safe to reset now: the fence wait above guarantees the GPU is done with
 		// every command list this frame's own allocator has ever produced.
 		frameResource.allocator->Reset();
@@ -273,6 +307,17 @@ namespace mv::backend::dx12_0
 		};
 
 		textureBarrier(frameResource.commandBuffer, barrier);
+
+		// Whatever this frame stamped comes down to the readback buffer while the
+		// list is still open; readTimestamps picks it up once the fence proves it.
+		if (timestampHeap_ && timestampCounts_[currentFrame_] > 0)
+		{
+			cmd->ResolveQueryData(
+				timestampHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+				currentFrame_ * rhi::IRHI::kMaxTimestamps, timestampCounts_[currentFrame_],
+				timestampReadback_.Get(),
+				(u64)currentFrame_ * rhi::IRHI::kMaxTimestamps * sizeof(u64));
+		}
 
 		cmd->Close();
 
@@ -1509,6 +1554,54 @@ namespace mv::backend::dx12_0
 	rhi::CommandBufferHandle DxRHI::getCurrentCommandBuffer() const
 	{
 		return frameResources_[currentFrame_].commandBuffer;
+	}
+
+	void DxRHI::writeTimestamp(rhi::CommandBufferHandle cmd, u32 slot)
+	{
+		if (!timestampHeap_ || slot >= rhi::IRHI::kMaxTimestamps)
+			return;
+
+		ID3D12GraphicsCommandList* commandList =
+			commandPool_[(u32)rhi::EQueueType::eGraphics].getCommandList(cmd).commandList();
+
+		commandList->EndQuery(
+			timestampHeap_.Get(), D3D12_QUERY_TYPE_TIMESTAMP,
+			currentFrame_ * rhi::IRHI::kMaxTimestamps + slot);
+
+		timestampCounts_[currentFrame_] =
+			(std::max)(timestampCounts_[currentFrame_], slot + 1);
+	}
+
+	u32 DxRHI::readTimestamps(f64* outMs, u32 capacity)
+	{
+		if (!timestampHeap_ || timestampFrequency_ == 0 || outMs == nullptr)
+			return 0;
+
+		// The oldest slot in flight: it becomes current on the NEXT beginFrame,
+		// so right now its fence has passed and its readback holds real values.
+		const u32 oldest = (currentFrame_ + 1) % framesInFlight_;
+		const u32 count = (std::min)(timestampCounts_[oldest], capacity);
+
+		if (count == 0)
+			return 0;
+
+		const u64 base = (u64)oldest * rhi::IRHI::kMaxTimestamps * sizeof(u64);
+
+		D3D12_RANGE readRange{ (SIZE_T)base, (SIZE_T)(base + count * sizeof(u64)) };
+		void* mapped = nullptr;
+
+		if (FAILED(timestampReadback_->Map(0, &readRange, &mapped)))
+			return 0;
+
+		const u64* ticks = (const u64*)((const u8*)mapped + base);
+
+		for (u32 i = 0; i < count; i++)
+			outMs[i] = (f64)ticks[i] * 1000.0 / (f64)timestampFrequency_;
+
+		D3D12_RANGE wrote{ 0, 0 };
+		timestampReadback_->Unmap(0, &wrote);
+
+		return count;
 	}
 
 	void DxRHI::freeImage(rhi::TextureHandle handle)

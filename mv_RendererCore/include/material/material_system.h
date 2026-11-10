@@ -57,7 +57,10 @@ namespace mv
 
 			u32 samplerIndex = 0;
 			u32 emissiveTexture = 0;
-			u32 pad[2] = { 0, 0 };
+
+			// Tiling detail overlay; zero tiling means none. See common.hlsli.
+			u32 detailTexture = 0;
+			f32 detailTiling = 0.0f;
 		};
 
 		// Any texture left INVALID_HANDLE is filled in with the matching neutral default,
@@ -69,6 +72,11 @@ namespace mv
 			rhi::TextureHandle normalTexture = INVALID_HANDLE;
 			rhi::TextureHandle occlusionTexture = INVALID_HANDLE;
 			rhi::TextureHandle emissiveTexture = INVALID_HANDLE;
+
+			// Optional tiling detail: repeats detailTiling times across [0,1] uv,
+			// multiplied over the base colour as a grey-centred overlay.
+			rhi::TextureHandle detailTexture = INVALID_HANDLE;
+			f32 detailTiling = 0.0f;
 
 			rhi::SamplerDesc sampler;
 

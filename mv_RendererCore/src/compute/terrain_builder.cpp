@@ -47,7 +47,9 @@ namespace mv::compute
 			f32 rockSlope;
 
 			f32 waterHeight;
-			u32 pad[3]{};
+			f32 edgeFalloffStart;
+			f32 edgeDepth;
+			f32 edgeCoastNoise;
 		};
 
 		GpuNoiseParams toGpu(const noise::NoiseDesc& desc)
@@ -255,6 +257,9 @@ namespace mv::compute
 		constants.snowHeight = desc.snowHeight;
 		constants.rockSlope = desc.rockSlope;
 		constants.waterHeight = desc.waterHeight;
+		constants.edgeFalloffStart = desc.edgeFalloffStart;
+		constants.edgeDepth = desc.edgeDepth;
+		constants.edgeCoastNoise = desc.edgeCoastNoise;
 
 		const u32 quads = std::max(1u, desc.resolution - 1);
 		const u32 vertexCount = desc.resolution * desc.resolution;

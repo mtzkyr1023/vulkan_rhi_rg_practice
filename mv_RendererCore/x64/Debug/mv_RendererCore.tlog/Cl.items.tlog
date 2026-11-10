@@ -25,6 +25,11 @@ E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\anim\animator.cpp;E:\w
 E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\props\skinned_prop_renderer.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\skinned_prop_renderer.obj
 E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\voxel\sculpt_volume.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\sculpt_volume.obj
 E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\voxel\sculpt_gpu.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\sculpt_gpu.obj
+E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\fx\particle_system.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\particle_system.obj
+E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\fx\track_marks.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\track_marks.obj
+E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\gi\gtao.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\gtao.obj
+E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\gi\probe_grid.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\probe_grid.obj
+E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\src\gi\ssgi.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\ssgi.obj
 E:\workspace_f\vulkan_rhi_rg_practice\thirdparty\imgui\imgui.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\imgui.obj
 E:\workspace_f\vulkan_rhi_rg_practice\thirdparty\imgui\imgui_draw.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\imgui_draw.obj
 E:\workspace_f\vulkan_rhi_rg_practice\thirdparty\imgui\imgui_tables.cpp;E:\workspace_f\vulkan_rhi_rg_practice\mv_RendererCore\x64\Debug\imgui_tables.obj

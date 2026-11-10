@@ -311,4 +311,72 @@ float mvNoiseSample(NoiseParams p, float x, float y)
 	return mvFractal(p, x + offsetX * p.warpStrength, y + offsetY * p.warpStrength);
 }
 
+// The terrain composite, the twin of noise::sampleTerrain in util/noise.cpp: the params'
+// own fractal as rolling lowlands, a ridged variant as mountains, and a low-frequency
+// mask deciding which of the two owns each region -- all sharing one domain warp.
+float mvTerrainCompositeSample(NoiseParams p, float x, float y)
+{
+	// One warp for the whole composite, so the lowlands, the mountains and the mask
+	// between them fold together instead of sliding across each other.
+	float wx = x;
+	float wy = y;
+
+	if (p.warpStrength > 0.0f)
+	{
+		NoiseParams warp = p;
+		warp.fractal = MV_NOISE_FRACTAL_FBM;
+		warp.octaves = 2;
+		warp.frequency = p.warpFrequency;
+		warp.warpStrength = 0.0f;
+
+		warp.seed = p.seed + 0x51ed2701u;
+		wx += mvFractal(warp, x, y) * p.warpStrength;
+
+		warp.seed = p.seed + 0x1b56c4e9u;
+		wy += mvFractal(warp, x, y) * p.warpStrength;
+	}
+
+	// Where the mountains are: a low-frequency field split into a soft mask. The
+	// smoothstep band is what gives the map both biomes -- narrower reads as a
+	// hard mountain wall, wider dissolves the lowlands entirely.
+	NoiseParams control = p;
+	control.fractal = MV_NOISE_FRACTAL_FBM;
+	control.octaves = 3;
+	control.frequency = p.frequency * 0.5f;
+	control.gain = 0.5f;
+	control.warpStrength = 0.0f;
+	control.seed = p.seed + 0x3c6ef372u;
+
+	const float c = mvFractal(control, wx, wy) * 0.5f + 0.5f;
+
+	float m = (c - 0.38f) / (0.62f - 0.38f);
+	m = clamp(m, 0.0f, 1.0f);
+	m = m * m * (3.0f - 2.0f * m);
+
+	// The lowlands: the caller's own fractal (billow by default), kept gentle.
+	NoiseParams lowlandParams = p;
+	lowlandParams.warpStrength = 0.0f;
+
+	const float lowland = mvFractal(lowlandParams, wx, wy);
+
+	// The mountains: ridged, a step higher in frequency and rougher in gain than
+	// the lowlands, so the crests keep detail the plains do not need.
+	NoiseParams mountainParams = p;
+	mountainParams.fractal = MV_NOISE_FRACTAL_RIDGED;
+	mountainParams.octaves = max(4u, p.octaves);
+	mountainParams.frequency = p.frequency * 1.35f;
+	mountainParams.gain = 0.45f;
+	mountainParams.warpStrength = 0.0f;
+	mountainParams.seed = p.seed + 0x7f4a7c15u;
+
+	const float mountain = mvFractal(mountainParams, wx, wy);
+
+	// Rolling plains, plus a mountain band that both lifts the ground and carves
+	// ridges into it. The mask scales the lift as well as the relief, so ranges
+	// rise out of the plains instead of being pasted onto them. The plains carry
+	// a small positive bias: the waterline sits at a quarter of the final range,
+	// and without the lift the normalisation drowns most of the flat land.
+	return 0.08f + lowland * 0.30f + m * (0.28f + 0.70f * mountain);
+}
+
 #endif
