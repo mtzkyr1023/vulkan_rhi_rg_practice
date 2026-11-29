@@ -41,3 +41,21 @@
 *.dwo
 
 *.vs
+# ---- Visual Studio / MSBuild build output ----
+[Xx]64/
+*.tlog
+*.idb
+*.lastbuildstate
+*.recipe
+*.ipch
+*.iobj
+*.ipdb
+*.log
+*.user
+.vs/
+
+# ---- Per-user runtime state ----
+imgui.ini
+
+# ---- Tooling ----
+.claude/worktrees/

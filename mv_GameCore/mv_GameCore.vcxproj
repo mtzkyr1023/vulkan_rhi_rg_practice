@@ -32,7 +32,7 @@
     <ClCompile Include="src\game\sound_synth.cpp" />
   </ItemGroup>
   <ItemGroup>
-    <ProjectReference Include="..\thirdparty\bullet3\mv_Bullet.vcxproj">
+    <ProjectReference Include="..\thirdparty\mv_Bullet\mv_Bullet.vcxproj">
       <Project>{7b6f0a9c-2d84-4c11-b7e2-91d54f30a6e8}</Project>
     </ProjectReference>
   </ItemGroup>
